@@ -33,7 +33,8 @@ public class GameRendererMixin {
         GLStateManagerFogService.fogColorBlue = this.fogBlue;
     }
 
-    //? if <1.8 {
+    //? if <1.7 {
+    // Only for versions without a V-Sync option of their own.
     private boolean lastVsyncStatus;
 
     @Inject(method = "render", at = @At("HEAD"))
@@ -44,7 +45,9 @@ public class GameRendererMixin {
             lastVsyncStatus = vsync;
         }
     }
+    //?}
 
+    //? if <1.8 {
     @Redirect(method = "renderWorld", at = @At(value = "FIELD", target = "Lnet/minecraft/client/options/GameOptions;fancyGraphics:Z"))
     private boolean celeritas$forceNormalTranslucentTerrainRendering(GameOptions instance) {
         return false;

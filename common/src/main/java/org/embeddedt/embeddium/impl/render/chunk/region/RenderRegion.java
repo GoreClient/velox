@@ -1,3 +1,6 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: geometry in a shared page (-Dvelox.pageArena) when a page arena is given;
+// tessellations keyed by any object, so a 16-bit-index tessellation (-Dvelox.u16Indices) sits beside the pass's own.
+// Modified by Velox (a fork of Celeritas), 2026-12-24: regions share the terrain buffers of the Vulkan renderer (-Dgore.vulkan=true).
 package org.embeddedt.embeddium.impl.render.chunk.region;
 
 import it.unimi.dsi.fastutil.objects.Object2ReferenceOpenHashMap;
@@ -63,6 +66,10 @@ public class RenderRegion {
 
     private int sectionCount;
 
+    /** Velox: changes with every change of {@link #sectionLoadTimes}. */
+    @Getter
+    private int loadTimeRevision;
+
     private final Map<TerrainRenderPass, SectionRenderDataStorage> sectionRenderData = new Reference2ReferenceOpenHashMap<>();
 
     @Nullable
@@ -82,7 +89,16 @@ public class RenderRegion {
     @Getter
     private int dataRevision = 0;
 
+    // Velox: when set, the region's geometry arena is a span of one of its pages
+    @Nullable
+    private final org.taumc.velox.terrain.page.VeloxPageArena pageArena;
+
     RenderRegion(int x, int y, int z, int id, StagingBuffer stagingBuffer, int commonVertexStride) {
+        this(x, y, z, id, stagingBuffer, commonVertexStride, null);
+    }
+
+    RenderRegion(int x, int y, int z, int id, StagingBuffer stagingBuffer, int commonVertexStride,
+                 @Nullable org.taumc.velox.terrain.page.VeloxPageArena pageArena) {
         this.x = x;
         this.y = y;
         this.z = z;
@@ -90,6 +106,7 @@ public class RenderRegion {
         this.id = id;
         this.stagingBuffer = stagingBuffer;
         this.commonVertexStride = commonVertexStride;
+        this.pageArena = pageArena;
     }
 
     public static long key(int x, int y, int z) {
@@ -134,7 +151,7 @@ public class RenderRegion {
 
     public void delete(CommandList commandList) {
         for (var storage : this.sectionRenderData.values()) {
-            storage.delete();
+            storage.delete(commandList);
         }
 
         this.sectionRenderData.clear();
@@ -181,14 +198,14 @@ public class RenderRegion {
         return storage;
     }
 
-    public void removeEmptyStorages() {
+    public void removeEmptyStorages(CommandList commandList) {
         if (this.sectionRenderData.isEmpty()) {
             return;
         }
 
         boolean anyRemoved = this.sectionRenderData.values().removeIf(s -> {
             if (s.isEmpty()) {
-                s.delete();
+                s.delete(commandList);
                 return true;
             } else {
                 return false;
@@ -211,6 +228,45 @@ public class RenderRegion {
 
     public boolean hasSectionsInPass(TerrainRenderPass pass) {
         return this.sectionRenderData.containsKey(pass);
+    }
+
+    // Velox: the passes as an array, the same instance for every region with the same set. Render thread only.
+    private static final java.util.ArrayList<TerrainRenderPass[]> VELOX_PASS_SETS = new java.util.ArrayList<>();
+    private TerrainRenderPass[] veloxPasses;
+    private int veloxPassesAt = -1;
+
+    public TerrainRenderPass[] veloxPasses() {
+        if (this.veloxPassesAt != this.passSetUpdateCount || this.veloxPasses.length != this.sectionRenderData.size()) {
+            this.veloxPasses = this.findVeloxPasses();
+            this.veloxPassesAt = this.passSetUpdateCount;
+        }
+
+        return this.veloxPasses;
+    }
+
+    private TerrainRenderPass[] findVeloxPasses() {
+        search:
+        for (TerrainRenderPass[] known : VELOX_PASS_SETS) {
+            if (known.length != this.sectionRenderData.size()) {
+                continue;
+            }
+
+            for (TerrainRenderPass pass : known) {
+                if (!this.sectionRenderData.containsKey(pass)) { // by identity, like the map
+                    continue search;
+                }
+            }
+
+            return known;
+        }
+
+        if (VELOX_PASS_SETS.size() >= 64) {
+            VELOX_PASS_SETS.clear(); // every reload makes new passes
+        }
+
+        TerrainRenderPass[] passes = this.sectionRenderData.keySet().toArray(new TerrainRenderPass[0]);
+        VELOX_PASS_SETS.add(passes);
+        return passes;
     }
 
     public Set<TerrainRenderPass> getPasses() {
@@ -242,7 +298,7 @@ public class RenderRegion {
         }
 
         this.sections[sectionIndex] = section;
-        this.sectionLoadTimes[sectionIndex] = 0;
+        this.clearLoadTime(sectionIndex);
         this.sectionCount++;
         this.dataRevision++;
     }
@@ -262,7 +318,7 @@ public class RenderRegion {
         }
 
         this.sections[sectionIndex] = null;
-        this.sectionLoadTimes[sectionIndex] = 0;
+        this.clearLoadTime(sectionIndex);
         this.sectionCount--;
         this.dataRevision++;
     }
@@ -271,6 +327,14 @@ public class RenderRegion {
         long timestamp = System.nanoTime();
         this.sectionLoadTimes[section.getSectionIndex()] = timestamp;
         this.newestSectionLoadTime = timestamp;
+        this.loadTimeRevision++;
+    }
+
+    private void clearLoadTime(int sectionIndex) {
+        if (this.sectionLoadTimes[sectionIndex] != 0) {
+            this.sectionLoadTimes[sectionIndex] = 0;
+            this.loadTimeRevision++;
+        }
     }
 
     @Nullable
@@ -285,7 +349,7 @@ public class RenderRegion {
 
     public DeviceResources createResources(CommandList commandList) {
         if (this.resources == null) {
-            this.resources = new DeviceResources(commandList, this.stagingBuffer, this.commonVertexStride);
+            this.resources = new DeviceResources(commandList, this.stagingBuffer, this.commonVertexStride, this.pageArena);
         }
 
         return this.resources;
@@ -312,18 +376,27 @@ public class RenderRegion {
         private final StagingBuffer stagingBuffer;
         private GlBufferArena indexArena;
         private GlBufferTexture vertexDataTexture;
-        private final Map<TerrainRenderPass.TessellationKey, GlTessellation> tessellations = new Object2ReferenceOpenHashMap<>();
+        private final Map<Object, GlTessellation> tessellations = new Object2ReferenceOpenHashMap<>();
 
         public DeviceResources(CommandList commandList, StagingBuffer stagingBuffer, int commonVertexStride) {
-            this.geometryArena = new GlBufferArena(commandList, commonVertexStride, MINIMUM_GEOMETRY_ARENA_BYTES, stagingBuffer);
+            this(commandList, stagingBuffer, commonVertexStride, null);
+        }
+
+        public DeviceResources(CommandList commandList, StagingBuffer stagingBuffer, int commonVertexStride,
+                               @Nullable org.taumc.velox.terrain.page.VeloxPageArena pageArena) {
+            this.geometryArena = stagingBuffer instanceof org.taumc.velox.vulkan.VkTerrainMemory vk
+                    ? new org.embeddedt.embeddium.impl.gl.arena.VkBufferArena(vk, vk.vertices(), commonVertexStride)
+                    : pageArena != null
+                    ? new GlBufferArena(commandList, commonVertexStride, MINIMUM_GEOMETRY_ARENA_BYTES, stagingBuffer, pageArena)
+                    : new GlBufferArena(commandList, commonVertexStride, MINIMUM_GEOMETRY_ARENA_BYTES, stagingBuffer);
             this.stagingBuffer = stagingBuffer;
         }
 
-        public GlTessellation getTessellation(TerrainRenderPass.TessellationKey key) {
+        public GlTessellation getTessellation(Object key) {
             return this.tessellations.get(key);
         }
 
-        public void updateTessellation(CommandList commandList, TerrainRenderPass.TessellationKey key, GlTessellation tessellation) {
+        public void updateTessellation(CommandList commandList, Object key, GlTessellation tessellation) {
             var previous = this.tessellations.put(key, tessellation);
 
             if (previous != null) {
@@ -347,7 +420,8 @@ public class RenderRegion {
          * Binds a texture buffer over the geometry arena to the active texture unit, for passes that pull vertex data.
          */
         public void bindVertexDataTexture(DeviceFunctions functions) {
-            long texels = this.geometryArena.getDeviceAllocatedMemoryL() / 4;
+            // Velox: a paged arena's segments are addressed from the start of the page buffer
+            long texels = this.geometryArena.getBufferObjectBytes() / 4;
 
             if (texels > functions.maxTextureBufferTexels()) {
                 throw new IllegalStateException("Geometry arena of " + texels + " texels exceeds the device's texture buffer limit of "
@@ -390,7 +464,9 @@ public class RenderRegion {
 
         public GlBufferArena getOrCreateIndexArena(CommandList commandList) {
             if (this.indexArena == null) {
-                this.indexArena = new GlBufferArena(commandList, 4, MINIMUM_INDEX_ARENA_BYTES, this.stagingBuffer);
+                this.indexArena = this.stagingBuffer instanceof org.taumc.velox.vulkan.VkTerrainMemory vk
+                        ? new org.embeddedt.embeddium.impl.gl.arena.VkBufferArena(vk, vk.indices(), 4)
+                        : new GlBufferArena(commandList, 4, MINIMUM_INDEX_ARENA_BYTES, this.stagingBuffer);
             }
             return this.indexArena;
         }

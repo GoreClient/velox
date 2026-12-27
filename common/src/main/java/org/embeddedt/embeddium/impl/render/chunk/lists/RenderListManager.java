@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: optional two-rate visibility for the terrain pass (velox.twoRateVisibility).
 package org.embeddedt.embeddium.impl.render.chunk.lists;
 
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
@@ -12,6 +13,7 @@ import org.embeddedt.embeddium.impl.render.viewport.Viewport;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Vector3fc;
+import org.taumc.velox.terrain.TwoRateVisibleSet;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
@@ -39,7 +41,7 @@ public class RenderListManager {
     private final boolean async;
 
     // Non-null for the duration of an in-progress graph search (already completed when the search ran inline).
-    private CompletableFuture<VisibleChunkCollector> currentOcclusionFuture;
+    private CompletableFuture<?> currentOcclusionFuture;
 
     @Getter
     @Setter
@@ -81,6 +83,17 @@ public class RenderListManager {
 
     private RenderListDebugStatistics debugStatistics;
 
+    // Velox two-rate visibility (terrain pass only, off by default): the cached frustum-free set, the version of the
+    // graph inputs it was built against, and whether the in-flight search is a refresh of that set.
+    private boolean twoRate;
+    private long twoRateGraphVersion;
+    @Nullable
+    private TwoRateVisibleSet twoRateSet;
+    @Nullable
+    private TwoRateVisibleSet pendingTwoRateSet;
+    private boolean twoRateSearchInFlight;
+    private int twoRateLastFiltered;
+
     /**
      * @param graph  the lattice and search thread shared with the other pass's manager
      * @param shadow whether this manager serves the shadow pass
@@ -107,8 +120,110 @@ public class RenderListManager {
 
         this.lattice.ensureWindowCovers(viewport.getChunkCoord(), searchDistance);
 
+        if (this.twoRate) {
+            this.updateTwoRate(viewport, frame, regionIdsLength, searchDistance, useOcclusionCulling, targetQueueSize);
+            return;
+        }
+
         this.submitSearch(frame, regionIdsLength, targetQueueSize, viewport, visitor ->
                 this.lattice.findVisible(visitor, viewport, searchDistance, regionIdsLength, useOcclusionCulling, true, frame));
+    }
+
+    /**
+     * Velox: turn on two-rate visibility for this (terrain) manager. The graph search then runs without the frustum,
+     * only when the camera changes section or the graph changes, and every frame the cached set is filtered against
+     * that frame's frustum on the render thread. Not for the shadow pass, whose search consumes the terrain search's
+     * root set.
+     */
+    public void enableTwoRateVisibility() {
+        if (this.shadow) {
+            throw new IllegalStateException("Two-rate visibility is for the terrain pass only");
+        }
+        this.twoRate = true;
+    }
+
+    public boolean isTwoRateVisibility() {
+        return this.twoRate;
+    }
+
+    /**
+     * Velox: something the graph search reads changed (a section loaded, unloaded or rebuilt), as opposed to only the
+     * camera moving. Two-rate visibility rebuilds its cached set when this advances.
+     */
+    public void onGraphInputChanged() {
+        this.twoRateGraphVersion++;
+    }
+
+    private void updateTwoRate(Viewport viewport, int frame, int regionIdsLength, float searchDistance,
+                               boolean useOcclusionCulling, int targetQueueSize) {
+        if (this.currentOcclusionFuture != null) {
+            throw new IllegalStateException("Occlusion work in progress while trying to submit next task");
+        }
+
+        var chunk = viewport.getChunkCoord();
+        var key = new TwoRateVisibleSet.Key(chunk.x(), chunk.y(), chunk.z(), this.twoRateGraphVersion, searchDistance,
+                useOcclusionCulling);
+        var cached = this.twoRateSet;
+
+        if (cached == null || cached.key().sectionDistance(key) > 1
+                || cached.key().searchDistance() != searchDistance
+                || cached.key().useOcclusionCulling() != useOcclusionCulling) {
+            // No usable set (first frame, teleport, render or fog distance change, spectator entering a block):
+            // search now, on this thread, so this frame is complete.
+            var snapshot = new SectionLattice.VisibilitySnapshot[1];
+            var future = this.graph.submit(() -> TwoRateVisibleSet.search(this.lattice, key, viewport,
+                    regionIdsLength, frame, snapshot), false);
+            cached = this.twoRateSet = future.join();
+            this.graph.onSearchJoined();
+            this.visibilitySnapshot = snapshot[0];
+            this.lastUpdatedFrame = frame;
+        } else if (!cached.key().equals(key)) {
+            // The camera moved to a neighbouring section, or the graph changed: refresh the set in the background
+            // and keep filtering the current one meanwhile (at most one frame behind, as upstream's lists are).
+            var snapshot = new SectionLattice.VisibilitySnapshot[1];
+            this.twoRateSearchInFlight = true;
+            this.pendingLastUpdatedFrame = frame;
+            this.currentOcclusionFuture = this.graph.submit(() -> {
+                this.pendingTwoRateSet = TwoRateVisibleSet.search(this.lattice, key, viewport, regionIdsLength, frame,
+                        snapshot);
+                this.pendingVisibilitySnapshot = snapshot[0];
+                return null;
+            }, this.async);
+
+            if (!this.async) {
+                this.finishPreviousGraphUpdate();
+                cached = this.twoRateSet;
+            }
+        }
+
+        // This frame's lists: the cached set through this frame's frustum, on the render thread. The collector reads
+        // only lattice arrays that a running search doesn't write (sections, regions, metadata).
+        var collector = new VisibleChunkCollector(this.lattice, frame, regionIdsLength, targetQueueSize,
+                viewport.getBlockCoord());
+        this.twoRateLastFiltered = cached.filter(this.lattice, viewport, regionIdsLength, collector);
+        collector.finishRebuildLists();
+
+        if (this.sectionTicker != null) {
+            this.sectionTicker.onRenderListUpdated(collector.getSortedRenderLists());
+        }
+
+        this.renderLists = collector.createRenderLists();
+        this.rebuildLists = collector.getRebuildLists();
+        this.debugStatistics = null;
+        this.needsUpdate = false;
+    }
+
+    /**
+     * Velox: a debug line for two-rate visibility, or {@code null} when it is off.
+     */
+    public @Nullable String getTwoRateDebugString() {
+        if (!this.twoRate) {
+            return null;
+        }
+
+        var set = this.twoRateSet;
+        return String.format("Velox two-rate: cached %d, drawn %d%s", set == null ? 0 : set.size(),
+                this.twoRateLastFiltered, this.twoRateSearchInFlight ? ", refreshing" : "");
     }
 
     /**
@@ -162,8 +277,21 @@ public class RenderListManager {
     }
 
     public void finishPreviousGraphUpdate() {
-        if (currentOcclusionFuture != null) {
-            VisibleChunkCollector visitor = currentOcclusionFuture.join();
+        if (currentOcclusionFuture != null && this.twoRateSearchInFlight) {
+            // Velox two-rate visibility: a refreshed frustum-free set, not render lists. The lists are made from it
+            // by the next filter, so ask for one even if nothing else changes.
+            currentOcclusionFuture.join();
+            this.twoRateSearchInFlight = false;
+            this.twoRateSet = this.pendingTwoRateSet;
+            this.pendingTwoRateSet = null;
+            this.visibilitySnapshot = this.pendingVisibilitySnapshot;
+            this.pendingVisibilitySnapshot = null;
+            this.currentOcclusionFuture = null;
+            this.lastUpdatedFrame = this.pendingLastUpdatedFrame;
+            this.needsUpdate = true;
+            this.graph.onSearchJoined();
+        } else if (currentOcclusionFuture != null) {
+            VisibleChunkCollector visitor = (VisibleChunkCollector) currentOcclusionFuture.join();
 
             this.renderLists = visitor.createRenderLists();
             this.rebuildLists = visitor.getRebuildLists();
@@ -191,8 +319,15 @@ public class RenderListManager {
         if (currentOcclusionFuture != null) {
             currentOcclusionFuture.join();
             currentOcclusionFuture = null;
+            this.twoRateSearchInFlight = false;
             this.graph.onSearchJoined();
         }
+        this.twoRateSet = null;
+        this.pendingTwoRateSet = null;
+    }
+
+    public boolean velox$searched() {
+        return this.visibilitySnapshot != SectionLattice.VisibilitySnapshot.EMPTY;
     }
 
     public boolean isSectionVisible(int x, int y, int z) {

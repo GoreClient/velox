@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: appendAll, for building one batch per page; 16-bit indices when flagged.
 package org.embeddedt.embeddium.impl.gl.device;
 
 import org.embeddedt.embeddium.impl.gl.tessellation.GlIndexType;
@@ -40,7 +41,7 @@ public final class DirectMultiDrawBatch extends MultiDrawBatch {
     }
 
     @Override
-    public void delete() {
+    public void delete(CommandList commandList) {
         LWJGL.nmemAlignedFree(this.pElementPointer);
         LWJGL.nmemAlignedFree(this.pElementCount);
         LWJGL.nmemAlignedFree(this.pBaseVertex);
@@ -70,6 +71,29 @@ public final class DirectMultiDrawBatch extends MultiDrawBatch {
         this.maxElementCount = Math.max(this.maxElementCount, mergedCount);
     }
 
+    /**
+     * Velox: appends every command of {@code other} (page multidraw concatenates the batches of the regions in a page).
+     * The caller must have made room: {@code size() + other.size() <= capacity() - 1}.
+     */
+    public void appendAll(DirectMultiDrawBatch other) {
+        int count = other.size;
+
+        if (count == 0) {
+            return;
+        }
+
+        if (this.size + count >= this.capacity()) {
+            throw new IllegalStateException("Batch of capacity " + this.capacity() + " can't take " + count + " more after " + this.size);
+        }
+
+        LWJGL.memCopy(other.pBaseVertex, this.pBaseVertex + ((long) this.size << 2), (long) count << 2);
+        LWJGL.memCopy(other.pElementCount, this.pElementCount + ((long) this.size << 2), (long) count << 2);
+        LWJGL.memCopy(other.pElementPointer, this.pElementPointer + ((long) this.size << POINTER_SHIFT), (long) count << POINTER_SHIFT);
+
+        this.size += count;
+        this.maxElementCount = Math.max(this.maxElementCount, other.maxElementCount);
+    }
+
     @Override
     public void upload(CommandList commandList) {
         // no-op: the GL call reads these arrays directly out of CPU memory
@@ -78,7 +102,7 @@ public final class DirectMultiDrawBatch extends MultiDrawBatch {
     @Override
     public void execute(CommandList commandList, GlTessellation tessellation, GlPrimitiveType primitiveType) {
         try (DrawCommandList drawCommandList = commandList.beginTessellating(tessellation)) {
-            drawCommandList.multiDrawElementsBaseVertex(this, primitiveType, GlIndexType.UNSIGNED_INT);
+            drawCommandList.multiDrawElementsBaseVertex(this, primitiveType, this.veloxIndexType());
         }
     }
 }

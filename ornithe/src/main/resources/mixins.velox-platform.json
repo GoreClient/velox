@@ -1,0 +1,40 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "plugin": "org.taumc.velox.ornithe.VeloxPlatformMixinPlugin",
+  "package": "org.taumc.velox.ornithe.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "client": [
+    "VeloxFancyCloudMixin",
+    "VeloxModelPartAccess",
+    "VeloxOutlineAccess",
+    "VeloxAtlasCacheMixin",
+    "VeloxSpriteMipmapCacheMixin",
+    "VeloxDirectRenderingMixin",
+    "VeloxDirectRenderTargetMixin",
+    "VeloxPresentLimitMixin",
+    "VeloxVignetteMixin",
+    "VeloxVignetteReloadMixin",
+    "VeloxShadedVignetteMixin",
+    "VeloxShadedStateMixin",
+    "VeloxShadedSunMixin",
+    "VeloxShadedViewMixin",
+    "VeloxSkyLastMixin",
+    "VeloxSkyLastDepthMixin",
+    "VeloxGameRendererInvoker",
+    "VeloxRenderScaleMixin",
+    "VeloxRenderScaleTargetMixin",
+    "VeloxRenderScaleViewportMixin",
+    "VeloxPassTimingWorldMixin",
+    "VeloxPassTimingGameRendererMixin",
+    "VeloxPassTimingBlitMixin",
+    "VeloxWindowChangeMixin",
+    "VeloxNoErrorContextMixin",
+    "VeloxGpuPreferenceMixin",
+    "VeloxDxgiPresentMixin",
+    "VeloxMinecraftResizeInvoker"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: region slot for page multidraw (VELOX_PAGE_SLOTS); 2026-12-17: tiling of greedy-merged quads (VELOX_GREEDY).
 // The position of the vertex around the model origin
 vec3 _vert_position;
 
@@ -18,6 +19,17 @@ uint _draw_id;
 
 // The material bits for the primitive
 uint _material_params;
+
+#ifdef VELOX_PAGE_SLOTS
+// Velox: the vertex's region slot in its geometry page (-Dvelox.pageMultidraw); with _draw_id it names the section
+uint _velox_region_slot;
+#endif
+
+#ifdef VELOX_GREEDY
+// Velox: a greedy-merged quad's tiling (-Dvelox.greedyMeshing): xy = the corner's tiling coordinate, in repeats of the
+// texture rectangle; zw = the rectangle's size in texture coordinates (zero for quads that are not merged)
+vec4 _velox_tile;
+#endif
 
 #define REGION_SIZE 256
 

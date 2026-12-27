@@ -12,17 +12,40 @@ public class SortedRenderLists implements ChunkRenderListIterable {
 
     private final ObjectArrayList<ChunkRenderList> lists;
     private final ReferenceOpenHashSet<TerrainRenderPass> passes;
+    private final boolean sorted;
 
     SortedRenderLists(ObjectArrayList<ChunkRenderList> lists) {
         this.lists = lists;
         this.passes = getAllPassesInLists(lists);
+        boolean sorted = false;
+
+        for (var pass : this.passes) {
+            sorted |= pass.isSorted();
+        }
+
+        this.sorted = sorted;
+    }
+
+    /** Velox: whether any region holds a pass that is drawn back to front. */
+    public boolean hasSortedPass() {
+        return this.sorted;
     }
 
     private static ReferenceOpenHashSet<TerrainRenderPass> getAllPassesInLists(ObjectArrayList<ChunkRenderList> lists) {
         ReferenceOpenHashSet<TerrainRenderPass> usedPasses = new ReferenceOpenHashSet<>();
+        Object last = null;
 
-        for (var list : lists) {
-            usedPasses.addAll(list.getRegion().getPasses());
+        // Velox: neighbouring regions nearly always hold the same passes, and share one array when they do
+        for (int i = 0, n = lists.size(); i < n; i++) {
+            TerrainRenderPass[] passes = lists.get(i).getRegion().veloxPasses();
+
+            if (passes != last) {
+                last = passes;
+
+                for (TerrainRenderPass pass : passes) {
+                    usedPasses.add(pass);
+                }
+            }
         }
 
         return usedPasses;

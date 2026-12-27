@@ -15,7 +15,9 @@
   "depends": {
   },
   "mixins": [
-    "mixins.celeritas.json"
+    "mixins.celeritas.json",
+    "mixins.velox-platform.json",
+    "mixins.velox.json"
   ],
   "custom": {}
 }

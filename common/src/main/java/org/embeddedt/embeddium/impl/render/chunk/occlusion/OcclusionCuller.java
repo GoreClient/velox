@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: drops sections hidden behind read-back depth (CPU Hi-Z, -Dvelox.cpuHiZ).
 package org.embeddedt.embeddium.impl.render.chunk.occlusion;
 
 import grondag.bitraster.AbstractRasterizer;
@@ -121,6 +122,9 @@ public class OcclusionCuller {
     private final RasterBudget rasterBudget = new RasterBudget();
     private boolean rasterActive;
 
+    // Velox: CPU Hi-Z query for the running search, or null
+    private org.taumc.velox.terrain.hiz.CpuHiZ.Query veloxHiZ;
+
     private boolean isCameraInUnloadedSection;
     private boolean isMultiRootSearch;
 
@@ -160,6 +164,9 @@ public class OcclusionCuller {
                             boolean recordVisible,
                             int frame)
     {
+        // Velox: CPU Hi-Z only serves the player camera's perspective search (the one that allows frustum clamping)
+        boolean veloxPerspectiveSearch = allowFrustumClamping;
+
         // Pre-size so enqueue is a bare store: at most one entry per installed cell.
         int installed = this.lattice.installedCount;
         if (this.queue.length < installed) {
@@ -202,7 +209,14 @@ public class OcclusionCuller {
             this.occludeCameraSection(viewport);
         }
 
-        this.process(visitor, viewport, searchDistance, useOcclusionCulling, allowFrustumClamping, frame);
+        this.veloxHiZ = useOcclusionCulling && veloxPerspectiveSearch && !this.isCameraInUnloadedSection
+                ? org.taumc.velox.terrain.hiz.CpuHiZ.query(viewport.getTransform()) : null;
+
+        try {
+            this.process(visitor, viewport, searchDistance, useOcclusionCulling, allowFrustumClamping, frame);
+        } finally {
+            this.veloxHiZ = null;
+        }
 
         if (this.rasterActive) {
             this.rasterBudget.endFrame(this.visibleCount);
@@ -243,6 +257,7 @@ public class OcclusionCuller {
 
         final RegionCullCache cache = this.regionCullCache;
         final CameraTransform transform = viewport.getTransform();
+        final org.taumc.velox.terrain.hiz.CpuHiZ.Query hiZ = this.veloxHiZ;
         final Vector3ic camera = viewport.getChunkCoord();
         final int camX = camera.x(), camY = camera.y(), camZ = camera.z();
         final long frameStamp = SectionLattice.frameStamp(frame);
@@ -319,6 +334,11 @@ public class OcclusionCuller {
                         compactMeta, PackedSectionMetadata.hasOccluderData(sm));
                 visible = result == RasterOccluder.SectionVisibility.VISIBLE;
                 traverse = result != RasterOccluder.SectionVisibility.HIDDEN;
+            }
+
+            // Velox: CPU Hi-Z. A section hidden behind recent depth isn't drawn, but the search still goes through it.
+            if (hiZ != null && visible && hiZ.isSectionHidden(chunkX, chunkY, chunkZ)) {
+                visible = false;
             }
 
             int sectionIndex = LocalSectionIndex.pack(chunkX, chunkY, chunkZ);

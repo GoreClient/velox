@@ -1,8 +1,12 @@
+// Velox hybrid, 2026-12-20. Adapted from the Gore 1.8.9 Celeritas Gen 2 patch (LGPL-3.0).
+// Modified by Velox (a fork of Celeritas), 2026-12-16: per-frame upload budget for first-time section meshes; 2026-12-17: optional two-rate visibility; mesh cache and page arena F3 lines; 2026-12-18: optional translucency re-sort trigger (velox.translucencyTrigger).
+// Modified by Velox (a fork of Celeritas), 2026-12-24: the Vulkan terrain renderer, without OpenGL timer queries (-Dgore.vulkan=true).
 package org.embeddedt.embeddium.impl.render.chunk;
 
 import it.unimi.dsi.fastutil.longs.Long2ReferenceMap;
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.objects.*;
+import org.taumc.velox.VeloxTuning;
 import lombok.Getter;
 import org.embeddedt.embeddium.impl.common.util.TimeUtil;
 import org.embeddedt.embeddium.impl.gl.device.CommandList;
@@ -79,6 +83,15 @@ public abstract class RenderSectionManager {
     private final Long2ReferenceMap<RenderSection> sectionByPosition = new Long2ReferenceOpenHashMap<>();
 
     private final ConcurrentLinkedDeque<ChunkJobResult<? extends ChunkTaskOutput>> buildResults = new ConcurrentLinkedDeque<>();
+
+    /**
+     * Velox: first-time meshes that finished but were held back by the per-frame upload budget. Kept apart from
+     * {@link #buildResults} so their job metrics are not collected twice.
+     */
+    private final ArrayList<ChunkJobResult.Success<? extends ChunkTaskOutput>> deferredUploads = new ArrayList<>();
+
+    /** Velox: set when this frame's chunk updates were requested immediately; the next upload then skips the budget. */
+    private boolean uploadEverythingRequested;
     private final ConcurrentLinkedDeque<Runnable> asyncSubmittedTasks = new ConcurrentLinkedDeque<>();
 
     private final ChunkRenderer chunkRenderer;
@@ -94,6 +107,10 @@ public abstract class RenderSectionManager {
     protected @Nullable Vector3d previousCameraPosition;
 
     private final CutPlaneIndex<RenderSection> cutPlaneIndex = new CutPlaneIndex<>();
+
+    /** Velox: re-sorts tree-sorted sections by how wrong their order can be, not by plane crossings (null when off) */
+    private final org.taumc.velox.terrain.sorting.TreeResortTrigger<RenderSection> veloxResortTrigger =
+            org.taumc.velox.VeloxTerrainTuning.TRANSLUCENCY_TRIGGER ? new org.taumc.velox.terrain.sorting.TreeResortTrigger<>() : null;
 
     private final ChunkJobMetricsTracker.MetricsData treeSortMetrics = new ChunkJobMetricsTracker.MetricsData();
     private long treeStatsWindowStart = System.nanoTime();
@@ -152,7 +169,9 @@ public abstract class RenderSectionManager {
                                 BiFunction<RenderDevice, RenderPassConfiguration<?>, ChunkRenderer> chunkRenderer,
                                 int renderDistance, CommandList commandList, int minSection, int maxSection,
                                 int requestedThreads, boolean hasShadowPass) {
-        this.chunkRenderer = chunkRenderer.apply(RenderDevice.INSTANCE, configuration);
+        this.chunkRenderer = org.taumc.velox.vulkan.VkMode.ACTIVE
+                ? new org.taumc.velox.vulkan.VkChunkRenderer(RenderDevice.INSTANCE, configuration, this.getFogService())
+                : chunkRenderer.apply(RenderDevice.INSTANCE, configuration);
 
         this.renderPassConfiguration = configuration;
 
@@ -167,6 +186,10 @@ public abstract class RenderSectionManager {
         AsyncOcclusionMode asyncMode = this.getAsyncOcclusionMode();
         this.sectionGraph = new SectionGraph(this.minSection, this.maxSection, asyncMode, hasShadowPass, this.useRasterOcclusionCulling());
         this.renderListManager = new RenderListManager(this.sectionGraph, false, asyncMode, this.createSectionTicker());
+        if (org.taumc.velox.VeloxTerrainTuning.TWO_RATE_VISIBILITY && !hasShadowPass) {
+            // Velox: off by default; the shadow search needs the terrain search's root set, so never with shaders
+            this.renderListManager.enableTwoRateVisibility();
+        }
         if (hasShadowPass) {
             this.shadowRenderListManager = new RenderListManager(this.sectionGraph, true, asyncMode, this.createSectionTicker());
         } else {
@@ -366,6 +389,13 @@ public abstract class RenderSectionManager {
 
     /** Resorts tree-sorted sections whose cut planes this frame's movement crossed, visible or not */
     private void scheduleTreeSortedUpdates() {
+        if (this.veloxResortTrigger != null && this.veloxResortTrigger.size() != 0) {
+            this.veloxResortTrigger.query(this.cameraPosition.x, this.cameraPosition.y, this.cameraPosition.z, section -> {
+                this.treeTriggersThisSecond++;
+                this.scheduleTreeSort(section);
+            });
+        }
+
         if (this.previousCameraPosition == null || this.cutPlaneIndex.size() == 0) {
             return;
         }
@@ -374,6 +404,10 @@ public abstract class RenderSectionManager {
                 this.previousCameraPosition.x, this.previousCameraPosition.y, this.previousCameraPosition.z,
                 this.cameraPosition.x, this.cameraPosition.y, this.cameraPosition.z,
                 section -> {
+                    // Velox: sections the re-sort trigger watches are left to it
+                    if (this.veloxResortTrigger != null && this.veloxResortTrigger.contains(section)) {
+                        return;
+                    }
                     this.treeTriggersThisSecond++;
                     this.scheduleTreeSort(section);
                 }
@@ -440,7 +474,7 @@ public abstract class RenderSectionManager {
     public abstract FogService getFogService();
 
     private boolean hasTranslucencySortedSections() {
-        return this.getCurrentRenderListManager().getRenderLists().getPasses().stream().anyMatch(TerrainRenderPass::isSorted);
+        return this.getCurrentRenderListManager().getRenderLists().hasSortedPass();
     }
 
     protected abstract boolean isSectionVisuallyEmpty(int x, int y, int z);
@@ -498,6 +532,9 @@ public abstract class RenderSectionManager {
         this.sectionMetricsTracker.removeSection(section);
 
         this.cutPlaneIndex.remove(section);
+        if (this.veloxResortTrigger != null) {
+            this.veloxResortTrigger.remove(section);
+        }
 
         section.delete();
 
@@ -512,7 +549,7 @@ public abstract class RenderSectionManager {
         RenderDevice device = RenderDevice.INSTANCE;
         CommandList commandList = device.createCommandList();
 
-        boolean shouldProfile = isDebugInfoShown();
+        boolean shouldProfile = isDebugInfoShown() && !org.taumc.velox.vulkan.VkMode.ACTIVE;
 
         TimerQueryManager timer = null;
 
@@ -530,6 +567,10 @@ public abstract class RenderSectionManager {
         }
 
         commandList.flush();
+    }
+
+    public boolean velox$searched() {
+        return this.getCurrentRenderListManager().velox$searched();
     }
 
     public boolean isSectionVisible(int x, int y, int z) {
@@ -571,6 +612,10 @@ public abstract class RenderSectionManager {
     }
 
     public void updateChunks(boolean updateImmediately) {
+        if (updateImmediately) {
+            this.uploadEverythingRequested = true;
+        }
+
         this.regions.update();
         this.jobMetricsTracker.tick();
 
@@ -588,6 +633,8 @@ public abstract class RenderSectionManager {
             if (CONTINUOUSLY_REMESH_WORLD && !this.getCurrentRenderListManager().getRebuildLists().hasAdditionalUpdates()) {
                 this.scheduleRebuildAll();
             }
+            // Velox: without worker threads, jobs left over from an earlier frame still have to run.
+            this.builder.tick();
             return;
         }
 
@@ -617,9 +664,19 @@ public abstract class RenderSectionManager {
     }
 
     public void uploadChunks() {
+        // Velox: a frame that waited on blocking rebuilds, or asked for everything immediately, uploads everything.
+        boolean uploadEverything = this.blockingResultsPending || this.uploadEverythingRequested
+                || VeloxTuning.UPLOAD_BUDGET_KIB <= 0;
+
         this.blockingResultsPending = false;
+        this.uploadEverythingRequested = false;
 
         var results = this.collectChunkBuildResults();
+
+        if (!this.deferredUploads.isEmpty()) {
+            results.addAll(this.deferredUploads);
+            this.deferredUploads.clear();
+        }
 
         if (results.isEmpty()) {
             return;
@@ -628,10 +685,30 @@ public abstract class RenderSectionManager {
         // Ensure occlusion threads are stopped at this point, as we're about to mutate render section data.
         this.finishAllGraphUpdates();
 
-        this.processChunkBuildResults(results);
+        ArrayList<ChunkJobResult.Success<? extends ChunkTaskOutput>> toUpload = results;
 
-        for (var result : results) {
-            result.output().delete();
+        if (!uploadEverything) {
+            toUpload = new ArrayList<>(results.size());
+            UploadBudget.partition(filterChunkBuildResults(results), RenderSectionManager::uploadBytes,
+                    this::mustUploadNow, this::squaredDistanceToCamera, VeloxTuning.uploadBudgetBytes(),
+                    toUpload, this.deferredUploads);
+        }
+
+        this.processChunkBuildResults(toUpload);
+
+        if (this.deferredUploads.isEmpty()) {
+            for (var result : results) {
+                result.output().delete();
+            }
+        } else {
+            // Held results keep their buffers; everything else (uploaded or superseded) is freed now.
+            var held = new ReferenceOpenHashSet<ChunkJobResult.Success<? extends ChunkTaskOutput>>(this.deferredUploads);
+
+            for (var result : results) {
+                if (!held.contains(result)) {
+                    result.output().delete();
+                }
+            }
         }
 
         // Forcefully mark the graph as needing updates if the previous render list detected an overflow of the
@@ -641,6 +718,53 @@ public abstract class RenderSectionManager {
                 || (this.isInShadowPass() && this.shadowRenderListManager != null && this.shadowRenderListManager.getRebuildLists().hasAdditionalUpdates())) {
             this.markGraphDirty();
         }
+    }
+
+    /** Velox: bytes a result will push through the staging buffer. */
+    private static long uploadBytes(ChunkJobResult.Success<? extends ChunkTaskOutput> result) {
+        if (!(result.output() instanceof ChunkBuildOutput build)) {
+            return 0;
+        }
+
+        long bytes = 0;
+
+        for (BuiltSectionMeshParts mesh : build.meshes.values()) {
+            bytes += mesh.vertexBuffer().getLength();
+
+            if (mesh.indexBuffer() != null) {
+                bytes += mesh.indexBuffer().getLength();
+            }
+        }
+
+        return bytes;
+    }
+
+    /**
+     * Velox: only a section's first mesh may wait for a later frame. A rebuild of a section already on screen or a
+     * sort must land now, or the player sees stale terrain after an edit; empty and nearby results always land too.
+     */
+    private boolean mustUploadNow(ChunkJobResult.Success<? extends ChunkTaskOutput> result) {
+        if (!(result.output() instanceof ChunkBuildOutput build) || build.meshes.isEmpty()) {
+            return true;
+        }
+
+        if (build.render.getBuiltContext() != null) {
+            return true;
+        }
+
+        double radius = VeloxTuning.UPLOAD_EXEMPT_RADIUS_BLOCKS;
+
+        return this.squaredDistanceToCamera(result) <= radius * radius;
+    }
+
+    private double squaredDistanceToCamera(ChunkJobResult.Success<? extends ChunkTaskOutput> result) {
+        RenderSection section = result.output().render;
+
+        double dx = (section.getOriginX() + 8) - this.cameraPosition.x;
+        double dy = (section.getOriginY() + 8) - this.cameraPosition.y;
+        double dz = (section.getOriginZ() + 8) - this.cameraPosition.z;
+
+        return dx * dx + dy * dy + dz * dz;
     }
 
     public final void tickVisibleRenders() {
@@ -676,6 +800,8 @@ public abstract class RenderSectionManager {
 
             if (job != null && latest) {
                 result.render.setBuildCancellationToken(null);
+                // Gore: completion can unblock a pending rebuild skipped by the previous visibility walk.
+                if (result.render.getPendingUpdate() != null) this.markGraphDirty();
             }
 
             result.render.setLastBuiltId(result.buildTime);
@@ -716,11 +842,19 @@ public abstract class RenderSectionManager {
 
             this.cutPlaneIndex.put(render, PartitionTree.mergeCutPlanes(trees), render.getOriginX(), render.getOriginY(), render.getOriginZ());
 
+            // Velox: the re-sort trigger takes the section over when its trees carry the bounds. The build sorted for the
+            // camera at submission; with a stale build that camera is unknown, and the trigger re-sorts at once.
+            boolean veloxWatched = this.veloxResortTrigger != null
+                    && this.veloxResortTrigger.put(render, trees, render.getOriginX(), render.getOriginY(), render.getOriginZ());
+            if (veloxWatched && latestBuild) {
+                this.veloxResortTrigger.sortedFor(render, render.lastCameraX, render.lastCameraY, render.lastCameraZ);
+            }
+
             // The build sorted for the camera at submission (see submitRebuildTasks). A crossing since then happened
             // before the planes were indexed, so it has to be caught here or the order stays stale until the next one.
             int ox = render.getOriginX(), oy = render.getOriginY(), oz = render.getOriginZ();
             for (PartitionTree tree : trees) {
-                if (latestBuild && tree.crossesCutPlane(render.lastCameraX - ox, render.lastCameraY - oy, render.lastCameraZ - oz,
+                if (!veloxWatched && latestBuild && tree.crossesCutPlane(render.lastCameraX - ox, render.lastCameraY - oy, render.lastCameraZ - oz,
                         this.cameraPosition.x - ox, this.cameraPosition.y - oy, this.cameraPosition.z - oz)) {
                     this.treeTriggersThisSecond++;
                     this.scheduleTreeSort(render);
@@ -738,6 +872,9 @@ public abstract class RenderSectionManager {
         } else {
             // a rebuild that is no longer tree-sorted must drop its stale planes
             this.cutPlaneIndex.remove(render);
+            if (this.veloxResortTrigger != null) {
+                this.veloxResortTrigger.remove(render);
+            }
         }
     }
 
@@ -789,22 +926,43 @@ public abstract class RenderSectionManager {
     }
 
     private ArrayList<ChunkJobResult.Success<? extends ChunkTaskOutput>> collectChunkBuildResults() {
+        var results = drainChunkBuildResults(this.buildResults);
+
+        for (var successfulResult : results) {
+            this.jobMetricsTracker.collectMetrics(successfulResult);
+
+            if (successfulResult.output() instanceof ChunkSortOutput sort && sort.render.isTreeSorted() && successfulResult.executionTimeNanos() >= 0) {
+                this.treeSortMetrics.collect(successfulResult.executionTimeNanos());
+            }
+        }
+
+        return results;
+    }
+
+    static ArrayList<ChunkJobResult.Success<? extends ChunkTaskOutput>> drainChunkBuildResults(Queue<ChunkJobResult<? extends ChunkTaskOutput>> buildResults) {
         ArrayList<ChunkJobResult.Success<? extends ChunkTaskOutput>> results = new ArrayList<>();
+        RuntimeException firstFailure = null;
         ChunkJobResult<? extends ChunkTaskOutput> result;
 
-        while ((result = this.buildResults.poll()) != null) {
+        while ((result = buildResults.poll()) != null) {
             if (result instanceof ChunkJobResult.Success<? extends ChunkTaskOutput> successfulResult) {
-                this.jobMetricsTracker.collectMetrics(successfulResult);
-
-                if (successfulResult.output() instanceof ChunkSortOutput sort && sort.render.isTreeSorted() && successfulResult.executionTimeNanos() >= 0) {
-                    this.treeSortMetrics.collect(successfulResult.executionTimeNanos());
-                }
                 results.add(successfulResult);
             } else if (result instanceof ChunkJobResult.Failure<? extends ChunkTaskOutput> failure) {
-                failure.abort();
+                if (firstFailure == null) {
+                    firstFailure = failure.asException();
+                } else if (firstFailure != failure.throwable()) {
+                    firstFailure.addSuppressed(failure.throwable());
+                }
             } else {
                 throw new AssertionError();
             }
+        }
+
+        if (firstFailure != null) {
+            for (var successfulResult : results) {
+                successfulResult.output().delete();
+            }
+            throw firstFailure;
         }
 
         return results;
@@ -880,10 +1038,27 @@ public abstract class RenderSectionManager {
     public ChunkBuilderSortTask createSortTask(RenderSection render, int buildId) {
         if(render.getTranslucencySortStates().isEmpty())
             return null;
+        if (this.veloxResortTrigger != null && render.isTreeSorted()) {
+            // Velox: this order is written for the current camera, which is where its box starts
+            this.veloxResortTrigger.sortedFor(render, cameraPosition.x, cameraPosition.y, cameraPosition.z);
+        }
         return new ChunkBuilderSortTask(render, cameraPosition.x, cameraPosition.y, cameraPosition.z, buildId, render.getTranslucencySortStates(), this.renderPassConfiguration);
     }
 
     public void markGraphDirty() {
+        if (this.shadowRenderListManager != null) {
+            this.shadowRenderListManager.setNeedsUpdate(true);
+        }
+        this.renderListManager.setNeedsUpdate(true);
+        // Velox: tells two-rate visibility that a graph input changed (a no-op counter when it is off)
+        this.renderListManager.onGraphInputChanged();
+    }
+
+    /**
+     * Velox: the camera moved or turned, but nothing the graph search reads changed. Same as {@link #markGraphDirty}
+     * except that two-rate visibility can keep its cached set (it only re-filters it).
+     */
+    public void markCameraDirty() {
         if (this.shadowRenderListManager != null) {
             this.shadowRenderListManager.setNeedsUpdate(true);
         }
@@ -917,25 +1092,33 @@ public abstract class RenderSectionManager {
 
         this.builder.shutdown(); // stop all the workers, and cancel any tasks
 
-        for (var result : this.collectChunkBuildResults()) {
-            result.output().delete(); // delete resources for any pending tasks (including those that were cancelled)
+        try {
+            for (var result : this.collectChunkBuildResults()) {
+                result.output().delete(); // delete resources for any pending tasks (including those that were cancelled)
+            }
+
+            for (var result : this.deferredUploads) {
+                result.output().delete();
+            }
+
+            this.deferredUploads.clear();
+        } finally {
+            this.renderListManager.destroy();
+            if (this.shadowRenderListManager != null) {
+                this.shadowRenderListManager.destroy();
+            }
+            this.sectionGraph.destroy();
+
+            try (CommandList commandList = RenderDevice.INSTANCE.createCommandList()) {
+                this.regions.delete(commandList);
+                this.chunkRenderer.delete(commandList);
+            }
+
+            this.renderPassDrawTimers.values().forEach(TimerQueryManager::close);
+            this.renderPassDrawTimers.clear();
+
+            this.sectionsWithGlobalEntities.clear();
         }
-
-        this.renderListManager.destroy();
-        if (this.shadowRenderListManager != null) {
-            this.shadowRenderListManager.destroy();
-        }
-        this.sectionGraph.destroy();
-
-        try (CommandList commandList = RenderDevice.INSTANCE.createCommandList()) {
-            this.regions.delete(commandList);
-            this.chunkRenderer.delete(commandList);
-        }
-
-        this.renderPassDrawTimers.values().forEach(TimerQueryManager::close);
-        this.renderPassDrawTimers.clear();
-
-        this.sectionsWithGlobalEntities.clear();
     }
 
     public int getTotalSections() {
@@ -1169,6 +1352,25 @@ public abstract class RenderSectionManager {
 
         var rebuildLists = this.getCurrentRenderListManager().getRebuildLists();
 
+        var veloxPages = this.regions.getPageArena();
+        if (veloxPages != null) {
+            list.add(veloxPages.debugString());
+        }
+
+        var veloxMeshCache = org.taumc.velox.terrain.meshcache.SessionMeshCache.debugString();
+        if (veloxMeshCache != null) {
+            list.add(veloxMeshCache);
+        }
+
+        var veloxTwoRate = this.renderListManager.getTwoRateDebugString();
+        if (veloxTwoRate != null) {
+            list.add(veloxTwoRate);
+        }
+
+        if (!this.deferredUploads.isEmpty()) {
+            list.add(String.format("Velox: %d first-time meshes waiting on the upload budget", this.deferredUploads.size()));
+        }
+
         list.add(String.format("Chunk Queues: U=%02d (P0=%03d | P1=%03d | P2=%03d) S=%03d/%03d",
                 this.buildResults.size(),
                 rebuildLists.getUpdateCount(ChunkUpdateType.IMPORTANT_REBUILD),
@@ -1197,7 +1399,7 @@ public abstract class RenderSectionManager {
             list.add(entry.getKey().name() + " - " + entry.getIntValue() + " sections, " + time);
         }
 
-        if (renderListManager.getRenderLists().getPasses().stream().anyMatch(TerrainRenderPass::isSorted)) {
+        if (renderListManager.getRenderLists().hasSortedPass()) {
             list.add(debugStats.getSortingString());
             list.add(String.format("Tree Sort: %d planes, %d trig/s, %d sorts/s, %s avg",
                     this.cutPlaneIndex.planeCount(), this.treeTriggersLastSecond,

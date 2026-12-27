@@ -1,4 +1,6 @@
 #version 330 core
+// Modified by Velox (a fork of Celeritas), 2026-12-17: per-region offsets by slot for page multidraw (VELOX_PAGE_SLOTS);
+// tiling of greedy-merged quads (VELOX_GREEDY).
 
 #ifdef LEGACY
 #extension GL_EXT_gpu_shader4 : require
@@ -17,9 +19,12 @@ out vec4 v_Color;
 out vec4 v_RdhFactor;
 out vec2 v_QuadCoord;
 out vec2 v_TexCoord;
+#ifdef VELOX_GREEDY
+out vec4 v_VeloxTile;
+#endif
 
-#if defined(USE_FOG) && defined(CHUNK_FADE_IN_DURATION_MS) && CHUNK_FADE_IN_DURATION_MS > 0
-out float v_ChunkAgeMs;
+#if defined(USE_FOG) && defined(USE_CHUNK_FADE_IN)
+out float v_ChunkFade;
 #endif
 
 out float v_MaterialMipBias;
@@ -36,15 +41,27 @@ out float v_FragDistance;
 
 uniform vec3 u_RegionOffset;
 
-#if defined(USE_FOG) && defined(CHUNK_FADE_IN_DURATION_MS) && CHUNK_FADE_IN_DURATION_MS > 0
-uniform float celeritas_ChunkAges[REGION_SIZE];
+#ifdef VELOX_PAGE_SLOTS
+// Velox: camera-relative offset of each region in the page being drawn, by region slot (zero for per-region draws,
+// which set u_RegionOffset instead; adding 0.0 leaves the result bit-identical)
+uniform vec3 u_VeloxRegionOffsets[VELOX_PAGE_SLOT_COUNT];
+#endif
+
+#if defined(USE_FOG) && defined(USE_CHUNK_FADE_IN)
+uniform float celeritas_ChunkFade[REGION_SIZE];
 #endif
 
 void main() {
+#ifdef VELOX_GREEDY
+    _velox_tile = vec4(0.0);
+#endif
     _vert_init();
 
     // Transform the chunk-local vertex position into world model space
     vec3 translation = u_RegionOffset + _get_draw_translation(_draw_id);
+#ifdef VELOX_PAGE_SLOTS
+    translation += u_VeloxRegionOffsets[_velox_region_slot];
+#endif
     vec3 position = _vert_position + translation;
 
 #if defined(USE_FOG_POSTMODERN)
@@ -66,12 +83,15 @@ void main() {
     v_QuadCoord = vec2(corner >= 2 ? 1.0 : 0.0,
             corner == 1 || corner == 2 ? 1.0 : 0.0);
     v_TexCoord = _vert_tex_diffuse_coord;
+#ifdef VELOX_GREEDY
+    v_VeloxTile = _velox_tile;
+#endif
 
     v_MaterialMipBias = _material_mip_bias(_material_params);
 #ifdef USE_FRAGMENT_DISCARD
     v_MaterialAlphaCutoff = _material_alpha_cutoff(_material_params);
 #endif
-#if defined(USE_FOG) && defined(CHUNK_FADE_IN_DURATION_MS) && CHUNK_FADE_IN_DURATION_MS > 0
-    v_ChunkAgeMs = celeritas_ChunkAges[_draw_id];
+#if defined(USE_FOG) && defined(USE_CHUNK_FADE_IN)
+    v_ChunkFade = celeritas_ChunkFade[_draw_id];
 #endif
 }

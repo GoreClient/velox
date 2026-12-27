@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-16: can keep a vertex array bound between consecutive draws.
 package org.embeddedt.embeddium.impl.gl.device;
 
 import org.embeddedt.embeddium.impl.gl.array.GlVertexArray;
@@ -36,6 +37,15 @@ public interface CommandList extends AutoCloseable {
     void flush();
 
     DrawCommandList beginTessellating(GlTessellation tessellation);
+
+    /**
+     * Velox: while set, ending a tessellation leaves its vertex array bound, so the next draw switches straight to its
+     * own vertex array instead of going through vertex array 0 first. Clearing it unbinds the vertex array, leaving the
+     * same state as if it had never been set. Callers must clear it before any code that expects vertex array 0
+     * (fixed-function rendering, other mods) runs.
+     */
+    default void setKeepVertexArrayBound(boolean keep) {
+    }
 
     void deleteTessellation(GlTessellation tessellation);
 

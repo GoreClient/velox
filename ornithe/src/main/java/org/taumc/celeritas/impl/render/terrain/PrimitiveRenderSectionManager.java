@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: optional raster occlusion (velox.rasterOcclusion).
 package org.taumc.celeritas.impl.render.terrain;
 
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
@@ -39,7 +40,9 @@ public class PrimitiveRenderSectionManager extends RenderSectionManager {
 
     public static PrimitiveRenderSectionManager create(ChunkVertexType vertexType, World world, int renderDistance, CommandList commandList) {
         // TODO support thread option
-        //? if <1.8 {
+        //? if >=1.7 <1.8 {
+        /*int idealThreadCount = org.taumc.velox.ornithe.BlockThreads.enabled() ? 0 : -1;
+        *///?} else if <1.8 {
         int idealThreadCount = -1;
         //?} else
         //int idealThreadCount = 0;
@@ -64,7 +67,9 @@ public class PrimitiveRenderSectionManager extends RenderSectionManager {
 
     @Override
     protected boolean useRasterOcclusionCulling() {
-        return false;
+        // Velox: off unless -Dvelox.rasterOcclusion=true. Called from the superclass constructor, so it must not
+        // read instance fields.
+        return org.taumc.velox.VeloxTerrainTuning.RASTER_OCCLUSION;
     }
 
     @Override
@@ -100,6 +105,13 @@ public class PrimitiveRenderSectionManager extends RenderSectionManager {
     @Override
     protected boolean isSectionVisuallyEmpty(int x, int y, int z) {
         var chunk = this.world.getChunkAt(x, z);
+        //? if >=1.7 {
+        // Velox: air needs no build. A block placed later marks the section dirty, which asks again.
+        if (!chunk.isEmpty()) {
+            var sections = chunk.getSections();
+            return y >= 0 && y < sections.length && (sections[y] == null || sections[y].isEmpty());
+        }
+        //?}
         return chunk.isEmpty();
     }
 
@@ -109,7 +121,7 @@ public class PrimitiveRenderSectionManager extends RenderSectionManager {
             return;
         }
         var sections = chunk.getSections();
-        if (sectionY < 0 || sectionY > sections.length) {
+        if (sectionY < 0 || sectionY >= sections.length) {
             return;
         }
 
@@ -147,8 +159,13 @@ public class PrimitiveRenderSectionManager extends RenderSectionManager {
         // TODO: This is a workaround until we properly snapshot chunk sections as is done in 1.12
         //? if >=1.8
         //populateTileEntities(this.world.getChunkAt(render.getChunkX(), render.getChunkZ()), render.getChunkY());
+        //? if >=1.7 <1.8 {
+        /*if (org.taumc.velox.ornithe.BlockThreads.active) {
+            org.taumc.velox.ornithe.BlockThreads.prepare(this.world.getChunkAt(render.getChunkX(), render.getChunkZ()), render.getChunkY());
+        }
+        *///?}
 
-        return new ChunkBuilderMeshingTask(render, context, buildId, this.cameraPosition);
+        return new ChunkBuilderMeshingTask(render, context, buildId, this.cameraPosition, this.useRasterOcclusionCulling());
     }
 
     @Override
@@ -176,6 +193,49 @@ public class PrimitiveRenderSectionManager extends RenderSectionManager {
     }
 
     private static class ChunkRenderer extends DefaultChunkRenderer {
+
+        // The primitive backend has a single fog component. Publish a fresh
+        // immutable key only on a transition so cached shader keys stay valid.
+        private java.util.List<org.embeddedt.embeddium.impl.render.chunk.shader.ChunkShaderComponent.Factory<?>> fogKey;
+
+        @Override
+        protected java.util.List<org.embeddedt.embeddium.impl.render.chunk.shader.ChunkShaderComponent.Factory<?>> getShaderComponents() {
+            var mode = this.environment.fogService().getFogMode();
+            if (fogKey == null || fogKey.get(0) != mode) fogKey = java.util.List.of(mode);
+            return fogKey;
+        }
+
+        private final StableSolids solids = new StableSolids();
+        private boolean stablePass;
+        private static final boolean STABLE = !"false".equalsIgnoreCase(System.getProperty("velox.stableSolids"));
+
+        @Override
+        protected void beginStable(ChunkRenderMatrices matrices, org.embeddedt.embeddium.impl.render.viewport.CameraTransform camera,
+                                   org.embeddedt.embeddium.impl.render.chunk.terrain.TerrainRenderPass pass, boolean compatible) {
+            stablePass = false;
+            if (!STABLE || pass != PrimitiveRenderPassConfigurationBuilder.SOLID_PASS) return;
+            //? if >=1.8 {
+            /*net.minecraft.client.Minecraft mc = net.minecraft.client.Minecraft.getInstance();
+            stablePass = compatible && mc.world != null && mc.screen == null
+                    && mc.options.perspective == 0 && !mc.options.anaglyph && !mc.options.fboEnable
+                    && mc.options.getCloudRenderMode() == 0 && mc.world.dimension.getId() == 0
+                    && mc.gameRenderer.getShader() == null;
+            solids.begin(matrices, camera, mc.width, mc.height, stablePass);
+            *///?}
+        }
+
+        @Override
+        protected boolean drawStable(CommandList list, org.embeddedt.embeddium.impl.gl.device.MultiDrawBatch batch,
+                                     org.embeddedt.embeddium.impl.gl.tessellation.GlTessellation vao,
+                                     org.embeddedt.embeddium.impl.gl.tessellation.GlPrimitiveType type) {
+            return stablePass && solids.draw(list, batch, vao, type);
+        }
+
+        @Override
+        public void delete(CommandList list) {
+            solids.release(list);
+            super.delete(list);
+        }
 
         public ChunkRenderer(RenderDevice device, RenderPassConfiguration<?> renderPassConfiguration) {
             super(device, renderPassConfiguration, GLStateManagerFogService.INSTANCE, GlStateService.UNCACHED);

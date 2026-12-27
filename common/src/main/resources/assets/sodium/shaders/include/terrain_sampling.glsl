@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: sampling with given derivatives for greedy-merged quads (VELOX_GREEDY).
 // Block atlas sampling, configured by TerrainSampling. For the filtered modes, the sampler bound to the atlas must
 // use LINEAR_MIPMAP_LINEAR/LINEAR filtering.
 #if defined(CELERITAS_TEX_FILTER_NEAREST_EMULATED) || defined(CELERITAS_TEX_FILTER_RGSS)
@@ -124,7 +125,44 @@ vec4 _sample_nearest(sampler2D tex, vec2 uv, vec2 du, vec2 dv, vec2 texelScreenS
     vec2 sampleUv = _atlas_clamp((texelCenter + texelOffset) * ATLAS_TEXEL_SIZE,
             _atlas_tap_bounds(_atlas_grad_level(du, dv)));
     _atlas_limit_footprint(du, dv);
-    return textureGrad(tex, sampleUv, du, dv);
+    vec4 color = textureGrad(tex, sampleUv, du, dv);
+
+#ifdef USE_FRAGMENT_DISCARD
+    // The edge blend mixes in the color of transparent texels, which is often black, so the part of a cutout edge
+    // that passes the alpha test would be darkened. Redo the blend between the surrounding level 0 texels weighted by
+    // alpha. Further away, mip levels darken edges in the same way, so the correction fades out over the same range
+    // where RGSS takes over, leaving no visible boundary.
+    float correction = 1.0 - smoothstep(1.0, 2.0, max(texelScreenSize.x, texelScreenSize.y) * ATLAS_MAX_DIMENSION);
+
+    if (correction > 0.0 && color.a > 0.0 && color.a < 1.0) {
+        vec2 weight = clamp(sampleUv * CELERITAS_ATLAS_SIZE - texelCenter, 0.0, 1.0);
+        vec4 bounds = _atlas_tap_bounds(0.0);
+
+        vec4 t00 = textureLod(tex, _atlas_clamp(texelCenter * ATLAS_TEXEL_SIZE, bounds), 0.0);
+        vec4 t10 = textureLod(tex, _atlas_clamp((texelCenter + vec2(1.0, 0.0)) * ATLAS_TEXEL_SIZE, bounds), 0.0);
+        vec4 t01 = textureLod(tex, _atlas_clamp((texelCenter + vec2(0.0, 1.0)) * ATLAS_TEXEL_SIZE, bounds), 0.0);
+        vec4 t11 = textureLod(tex, _atlas_clamp((texelCenter + vec2(1.0, 1.0)) * ATLAS_TEXEL_SIZE, bounds), 0.0);
+
+        vec4 premultiplied = mix(
+                mix(vec4(t00.rgb * t00.a, t00.a), vec4(t10.rgb * t10.a, t10.a), weight.x),
+                mix(vec4(t01.rgb * t01.a, t01.a), vec4(t11.rgb * t11.a, t11.a), weight.x),
+                weight.y);
+
+        if (premultiplied.a > 0.0) {
+            color.rgb = mix(color.rgb, premultiplied.rgb / premultiplied.a, correction);
+        }
+    }
+#endif
+
+    return color;
+}
+
+vec4 _rgss_taps(sampler2D tex, vec2 uv, float level, vec4 bounds) {
+    vec4 color = textureLod(tex, _atlas_clamp(uv + vec2(0.125, 0.375) * ATLAS_TEXEL_SIZE, bounds), level);
+    color += textureLod(tex, _atlas_clamp(uv + vec2(-0.125, -0.375) * ATLAS_TEXEL_SIZE, bounds), level);
+    color += textureLod(tex, _atlas_clamp(uv + vec2(0.375, -0.125) * ATLAS_TEXEL_SIZE, bounds), level);
+    color += textureLod(tex, _atlas_clamp(uv + vec2(-0.375, 0.125) * ATLAS_TEXEL_SIZE, bounds), level);
+    return color * 0.25;
 }
 
 // Rotated-grid supersampling. du and dv are unbiased; biasScale is exp2(bias).
@@ -143,14 +181,17 @@ vec4 _sample_rgss(sampler2D tex, vec2 uv, vec2 du, vec2 dv, vec2 texelScreenSize
     vec2 dvTexels = dv * ATLAS_MAX_DIMENSION;
     float lod = _atlas_limit_level(max(0.0, 0.25 * log2(dot(duTexels, duTexels) * dot(dvTexels, dvTexels)) + bias));
 
-    // The sampler blends the two levels around lod, so the coarser one sets the inset.
-    vec4 bounds = _atlas_tap_bounds(_atlas_limit_level(floor(lod) + 1.0));
-
-    vec4 rgssColor = textureLod(tex, _atlas_clamp(uv + vec2(0.125, 0.375) * ATLAS_TEXEL_SIZE, bounds), lod);
-    rgssColor += textureLod(tex, _atlas_clamp(uv + vec2(-0.125, -0.375) * ATLAS_TEXEL_SIZE, bounds), lod);
-    rgssColor += textureLod(tex, _atlas_clamp(uv + vec2(0.375, -0.125) * ATLAS_TEXEL_SIZE, bounds), lod);
-    rgssColor += textureLod(tex, _atlas_clamp(uv + vec2(-0.375, 0.125) * ATLAS_TEXEL_SIZE, bounds), lod);
-    rgssColor *= 0.25;
+#ifdef CELERITAS_ATLAS_EDGE_MASK
+    // Each level is read separately with its own inset. Letting the sampler blend them would need the coarser level's
+    // inset for both, which cuts off the finer level's edge texels and makes sprite borders jump at every whole level.
+    float lowLevel = floor(lod);
+    float highLevel = _atlas_limit_level(lowLevel + 1.0);
+    vec4 rgssColor = mix(_rgss_taps(tex, uv, lowLevel, _atlas_tap_bounds(lowLevel)),
+            _rgss_taps(tex, uv, highLevel, _atlas_tap_bounds(highLevel)),
+            lod - lowLevel);
+#else
+    vec4 rgssColor = _rgss_taps(tex, uv, lod, _atlas_tap_bounds(lod));
+#endif
 
     if (blendFactor >= 1.0) {
         return rgssColor;
@@ -184,3 +225,26 @@ vec4 _sample_terrain(sampler2D tex, vec2 uv, float bias) {
     return texture(tex, uv, bias);
 #endif
 }
+
+#ifdef VELOX_GREEDY
+// Velox: like _sample_terrain, but with the derivatives given. A greedy-merged quad wraps its coordinate at each
+// repeat of its texture, where the coordinate's own derivatives would jump and pick the smallest mip level.
+vec4 _velox_sample_terrain_grad(sampler2D tex, vec2 uv, vec2 du, vec2 dv, float bias) {
+    float biasScale = exp2(bias);
+#if defined(CELERITAS_TEX_FILTER_NEAREST_EMULATED) || defined(CELERITAS_TEX_FILTER_RGSS)
+    vec2 texelScreenSize = sqrt(du * du + dv * dv);
+
+    if (!_atlas_load_bounds(uv)) {
+        return _sample_native(tex, uv, du * biasScale, dv * biasScale);
+    }
+
+#ifdef CELERITAS_TEX_FILTER_RGSS
+    return _sample_rgss(tex, uv, du, dv, texelScreenSize, bias, biasScale);
+#else
+    return _sample_nearest(tex, uv, du * biasScale, dv * biasScale, texelScreenSize);
+#endif
+#else
+    return textureGrad(tex, uv, du * biasScale, dv * biasScale);
+#endif
+}
+#endif

@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: decodes the region slot for page multidraw (VELOX_PAGE_SLOTS).
 #if !defined(VERT_POS_SCALE)
 #error "VERT_POS_SCALE not defined"
 #elif !defined(VERT_POS_OFFSET)
@@ -31,7 +32,13 @@ void _vert_init() {
     _vert_color = a_Color;
     _vert_rdh_factor = _get_rdh_factor();
 
+#ifdef VELOX_PAGE_SLOTS
+    // Velox: materials use bits 0-2; the region slot is bit 3 here plus the spare top bit of the packed position
+    _material_params = (packed_draw_params) & 0x7u;
+    _velox_region_slot = ((packed_draw_params >> 3) & 0x1u) | ((a_PosId.w >> 14u) & 0x2u);
+#else
     _material_params = (packed_draw_params) & 0xFu;
+#endif
     _draw_id = (packed_draw_params >> 8) & 0xFFu;
     _vert_tex_light_coord = _vert_decode_light_coord(a_LightCoord);
 }

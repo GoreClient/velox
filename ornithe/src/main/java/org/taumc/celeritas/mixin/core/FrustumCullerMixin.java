@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-18: passes the view-projection matrix to the viewport when -Dvelox.rasterOcclusion=true.
 package org.taumc.celeritas.mixin.core;
 
 import net.minecraft.client.render.FrustumCuller;
@@ -49,6 +50,9 @@ public class FrustumCullerMixin implements ViewportProvider {
                 .mul(modelMatrix)
                 .translate(eyeOffset);
         FrustumIntersection jomlFrustum = new FrustumIntersection(viewProjection, true);
-        return new Viewport(jomlFrustum::testAab, new Vector3d(this.x, this.y, this.z).add(eyeOffset));
+        // Velox: with -Dvelox.rasterOcclusion=true the viewport also carries the eye-relative view-projection matrix,
+        // which upstream's CPU raster occluder needs (without it the occluder never runs).
+        return new Viewport(jomlFrustum::testAab, new Vector3d(this.x, this.y, this.z).add(eyeOffset),
+                org.taumc.velox.VeloxTerrainTuning.RASTER_OCCLUSION ? viewProjection : null);
     }
 }

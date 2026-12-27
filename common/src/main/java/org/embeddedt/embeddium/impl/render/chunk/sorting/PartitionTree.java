@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-18: optional per-split camera bounds and quad bounds for the re-sort trigger (velox.translucencyTrigger).
 package org.embeddedt.embeddium.impl.render.chunk.sorting;
 
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
@@ -14,33 +15,54 @@ public final class PartitionTree implements SortState.Resortable {
     private final Node root;
     private final int quadCount;
     private final float[][] cutPlanes;
+    /** Velox: the quads' bounds {minX, minY, minZ, maxX, maxY, maxZ}, recorded with the split bounds; else null */
+    private final float @Nullable [] veloxQuadBounds;
 
-    private PartitionTree(Node root, int quadCount, float[][] cutPlanes) {
+    private PartitionTree(Node root, int quadCount, float[][] cutPlanes, float @Nullable [] veloxQuadBounds) {
         this.root = root;
         this.quadCount = quadCount;
         this.cutPlanes = cutPlanes;
+        this.veloxQuadBounds = veloxQuadBounds;
     }
 
     static final int STATIC_LEAF_QUADS = 256;
 
+    /** Velox: whether splits record the camera bounds read by {@link #veloxValidBox} */
+    private static final boolean VELOX_VALIDITY = org.taumc.velox.VeloxTerrainTuning.TRANSLUCENCY_TRIGGER;
+
     // null when some slab has no free cut
     public static @Nullable PartitionTree build(QuadSet quads) {
-        return build(quads, STATIC_LEAF_QUADS);
+        return build(quads, STATIC_LEAF_QUADS, VELOX_VALIDITY);
+    }
+
+    /** Velox: as {@link #build(QuadSet)}, always recording the bounds read by {@link #veloxValidBox} */
+    public static @Nullable PartitionTree veloxBuildWithBounds(QuadSet quads) {
+        return build(quads, STATIC_LEAF_QUADS, true);
     }
 
     static @Nullable PartitionTree build(QuadSet quads, int staticLeafQuads) {
+        return build(quads, staticLeafQuads, VELOX_VALIDITY);
+    }
+
+    static @Nullable PartitionTree build(QuadSet quads, int staticLeafQuads, boolean veloxBounds) {
         int[] all = new int[quads.count()];
         for (int i = 0; i < all.length; i++) all[i] = i;
 
         FloatArrayList[] cuts = { new FloatArrayList(), new FloatArrayList(), new FloatArrayList() };
-        Node root = partition(quads, all, 2, cuts, staticLeafQuads);
+        Node root = partition(quads, all, 2, cuts, staticLeafQuads, veloxBounds);
         if (root == null) return null;
 
         float[][] cutPlanes = new float[3][];
         for (int a = 0; a < 3; a++) {
             cutPlanes[a] = sortAndDedup(cuts[a]);
         }
-        return new PartitionTree(root, quads.count(), cutPlanes);
+
+        float[] quadBounds = null;
+        if (veloxBounds) {
+            QuadSet.Bounds union = quads.union();
+            quadBounds = new float[] { union.minX(), union.minY(), union.minZ(), union.maxX(), union.maxY(), union.maxZ() };
+        }
+        return new PartitionTree(root, quads.count(), cutPlanes, quadBounds);
     }
 
     public static float[][] mergeCutPlanes(Collection<PartitionTree> trees) {
@@ -74,7 +96,7 @@ public final class PartitionTree implements SortState.Resortable {
         return FloatArrays.copy(array, 0, n);
     }
 
-    private static Node partition(QuadSet quads, int[] group, int parentAxis, FloatArrayList[] collectedCuts, int staticLeafQuads) {
+    private static Node partition(QuadSet quads, int[] group, int parentAxis, FloatArrayList[] collectedCuts, int staticLeafQuads, boolean veloxBounds) {
         if (group.length <= 1) {
             return new Leaf(group);
         }
@@ -105,7 +127,7 @@ public final class PartitionTree implements SortState.Resortable {
             if (topological != null) {
                 return new Leaf(topological);
             }
-            return partitionIntersectors(quads, group, collectedCuts, staticLeafQuads);
+            return partitionIntersectors(quads, group, collectedCuts, staticLeafQuads, veloxBounds);
         }
 
         Buckets buckets = bucket(quads, group, axis, planes);
@@ -128,7 +150,7 @@ public final class PartitionTree implements SortState.Resortable {
                 slabs[i] = EMPTY;
                 continue;
             }
-            Node child = partition(quads, slabGroup, axis, collectedCuts, staticLeafQuads);
+            Node child = partition(quads, slabGroup, axis, collectedCuts, staticLeafQuads, veloxBounds);
             if (child == null) return null;
             slabs[i] = child;
         }
@@ -141,7 +163,10 @@ public final class PartitionTree implements SortState.Resortable {
         for (float plane : planes) {
             collectedCuts[axis].add(plane);
         }
-        return new Split(axis, planes, slabs, onPlane);
+
+        // Velox: how far the camera may move along this axis before the order goes wrong (velox.translucencyTrigger)
+        float[][] bounds = veloxBounds ? org.taumc.velox.terrain.sorting.SortValidity.splitBounds(quads, axis, planes, slabLists, onPlaneLists, QuadSet.EPSILON) : null;
+        return new Split(axis, planes, slabs, onPlane, bounds == null ? null : bounds[0], bounds == null ? null : bounds[1]);
     }
 
     private record Buckets(IntArrayList[] onPlane, IntArrayList[] slabs) {}
@@ -192,7 +217,7 @@ public final class PartitionTree implements SortState.Resortable {
         return true;
     }
 
-    private static @Nullable Node partitionIntersectors(QuadSet quads, int[] group, FloatArrayList[] collectedCuts, int staticLeafQuads) {
+    private static @Nullable Node partitionIntersectors(QuadSet quads, int[] group, FloatArrayList[] collectedCuts, int staticLeafQuads, boolean veloxBounds) {
         int n = group.length;
         if (n > TranslucentSorter.MAX_TOPO_QUADS) return null;
 
@@ -227,8 +252,8 @@ public final class PartitionTree implements SortState.Resortable {
         for (int i = 0, f = 0, r = 0; i < n; i++) {
             if (primary[i]) first[f++] = group[i]; else rest[r++] = group[i];
         }
-        Node a = partition(quads, first, 2, collectedCuts, staticLeafQuads);
-        Node b = a == null ? null : partition(quads, rest, 2, collectedCuts, staticLeafQuads);
+        Node a = partition(quads, first, 2, collectedCuts, staticLeafQuads, veloxBounds);
+        Node b = a == null ? null : partition(quads, rest, 2, collectedCuts, staticLeafQuads, veloxBounds);
         return b == null ? null : new Fixed(a, b);
     }
 
@@ -410,6 +435,58 @@ public final class PartitionTree implements SortState.Resortable {
         }
     }
 
+    /**
+     * Velox: the box of section-local camera positions in which the order written for {@code (camX, camY, camZ)}
+     * draws no pair of quads in a worse order than a fresh sort would, as {minX, minY, minZ, maxX, maxY, maxZ}. Always
+     * contains the camera. Returns false, leaving the box unspecified, when the tree was built without the bounds.
+     */
+    public boolean veloxValidBox(float camX, float camY, float camZ, float[] box) {
+        if (this.veloxQuadBounds == null) {
+            return false;
+        }
+
+        box[0] = box[1] = box[2] = Float.NEGATIVE_INFINITY;
+        box[3] = box[4] = box[5] = Float.POSITIVE_INFINITY;
+        return veloxNarrow(this.root, camX, camY, camZ, box);
+    }
+
+    private static boolean veloxNarrow(Node node, float camX, float camY, float camZ, float[] box) {
+        if (node instanceof Leaf) {
+            return true;
+        }
+
+        if (node instanceof Fixed fixed) {
+            return veloxNarrow(fixed.first, camX, camY, camZ, box) && veloxNarrow(fixed.rest, camX, camY, camZ, box);
+        }
+
+        Split split = (Split) node;
+        if (split.veloxLower == null || split.veloxUpper == null) {
+            return false;
+        }
+
+        float camCoord = split.axis == 0 ? camX : split.axis == 1 ? camY : camZ;
+
+        // the same slab as write() picks
+        int slab = 0;
+        while (slab < split.planes.length && split.planes[slab] <= camCoord + QuadSet.EPSILON) slab++;
+
+        box[split.axis] = Math.max(box[split.axis], split.veloxLower[slab]);
+        box[split.axis + 3] = Math.min(box[split.axis + 3], split.veloxUpper[slab]);
+
+        for (Node child : split.slabs) {
+            if (!veloxNarrow(child, camX, camY, camZ, box)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Velox: the quads' bounds {minX, minY, minZ, maxX, maxY, maxZ} (section-local), or null without the split bounds */
+    public float @Nullable [] veloxQuadBounds() {
+        return this.veloxQuadBounds;
+    }
+
     public boolean crossesCutPlane(double lastX, double lastY, double lastZ, double camX, double camY, double camZ) {
         return crossesOnAxis(0, lastX, camX) || crossesOnAxis(1, lastY, camY) || crossesOnAxis(2, lastZ, camZ);
     }
@@ -440,6 +517,7 @@ public final class PartitionTree implements SortState.Resortable {
 
     sealed interface Node permits Leaf, Split, Fixed {}
     record Leaf(int[] quads) implements Node {}
-    record Split(int axis, float[] planes, Node[] slabs, int[][] onPlane) implements Node {}
+    /** veloxLower / veloxUpper: per camera slab, the camera bounds along the axis (Velox; null when not recorded) */
+    record Split(int axis, float[] planes, Node[] slabs, int[][] onPlane, float @Nullable [] veloxLower, float @Nullable [] veloxUpper) implements Node {}
     record Fixed(Node first, Node rest) implements Node {}
 }

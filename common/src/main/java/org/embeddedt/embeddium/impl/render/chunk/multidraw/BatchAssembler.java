@@ -1,8 +1,8 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-16: multidraw path override and driver rules for indirect draws; 2026-12-17: direct batches under page multidraw; 2026-12-17: tags commands with their section and turns indirect batches on for GPU culling (-Dvelox.gpuCulling). 16-bit index decision (-Dvelox.u16Indices).
+// Modified by Velox (a fork of Celeritas), 2026-12-24: command lists of the Vulkan renderer (-Dgore.vulkan=true).
 package org.embeddedt.embeddium.impl.render.chunk.multidraw;
 
-import org.embeddedt.embeddium.impl.gl.device.CommandList;
-import org.embeddedt.embeddium.impl.gl.device.DirectMultiDrawBatch;
-import org.embeddedt.embeddium.impl.gl.device.MultiDrawBatch;
+import org.embeddedt.embeddium.impl.gl.device.*;
 import org.embeddedt.embeddium.impl.gl.tessellation.GlTessellation;
 import org.embeddedt.embeddium.impl.model.quad.properties.ModelQuadFacing;
 import org.embeddedt.embeddium.impl.render.chunk.compile.sorting.ChunkPrimitiveType;
@@ -14,6 +14,8 @@ import org.embeddedt.embeddium.impl.render.chunk.region.RenderRegion;
 import org.embeddedt.embeddium.impl.render.chunk.terrain.TerrainRenderPass;
 import org.embeddedt.embeddium.impl.render.viewport.CameraTransform;
 import org.embeddedt.embeddium.impl.util.BitwiseMath;
+import org.taumc.velox.VeloxTuning;
+import org.taumc.velox.terrain.MultiDrawDriverGate;
 
 /**
  * Turns a region's visible section list into a {@link MultiDrawBatch}.
@@ -25,11 +27,58 @@ public final class BatchAssembler {
      */
     private static final int MASK_NOT_UNIFORM = -1;
 
-    private BatchAssembler() {
+    private final boolean prefersIndirect;
+
+    // Velox: GPU-driven culling needs indirect batches that keep each command's section (unsorted passes only)
+    private final boolean gpuCulling;
+
+    public BatchAssembler(RenderDevice device) {
+        // Mesa's radeonsi driver enables glthread by default, which copies every direct multidraw's command arrays
+        // (16 bytes per draw) into 8 KiB batches. A region's draw fills about one batch, so the render thread ends up
+        // waiting on the driver thread, whereas an indirect draw is one small fixed-size command. While that wait
+        // doesn't technically burn CPU cycles, it prevents the game from making progress on other client-side tasks,
+        // so it's more efficient to use indirect draws and eat the small GPU-side cost they have.
+        // Velox: page multidraw concatenates region batches on the CPU, which indirect batches don't keep
+        this.gpuCulling = !org.taumc.velox.vulkan.VkMode.ACTIVE && org.taumc.velox.terrain.hiz.GpuCuller.isUsable(device);
+        this.prefersIndirect = !org.taumc.velox.vulkan.VkMode.ACTIVE && (choosesIndirect(device) || this.gpuCulling) && !org.taumc.velox.VeloxTerrainTuning.PAGE_MULTIDRAW;
     }
 
-    private static MultiDrawBatch createBatch(int capacity) {
-        return new DirectMultiDrawBatch(capacity);
+    /** Velox: whether unsorted batches carry GPU culling data. */
+    public boolean usesGpuCulling() {
+        return this.gpuCulling;
+    }
+
+    /**
+     * Velox: {@code -Dvelox.multidraw=auto|direct|indirect} overrides the choice, so either path can be measured on
+     * any driver. AUTO is upstream's rule.
+     */
+    public static boolean choosesIndirect(RenderDevice device) {
+        boolean supported = device.getDeviceFunctions().multiDrawIndirectFunctions().isSupported();
+
+        boolean wanted = switch (VeloxTuning.MULTIDRAW_MODE) {
+            case DIRECT -> false;
+            case INDIRECT -> supported;
+            case AUTO -> supported && device.getDriverInfo().isMesa() && device.getDriverInfo().getVendor().equals("AMD");
+        };
+
+        // Velox: drivers known to misbehave with indirect multidraw, plus -Dvelox.indirectDeny, use the direct path.
+        return wanted && MultiDrawDriverGate.allowsIndirect(device.getDriverInfo());
+    }
+
+    private MultiDrawBatch createBatch(RenderRegion region, int capacity) {
+        return this.createBatch(region, capacity, false);
+    }
+
+    private MultiDrawBatch createBatch(RenderRegion region, int capacity, boolean cullable) {
+        if (org.taumc.velox.vulkan.VkMode.ACTIVE) {
+            return new org.taumc.velox.vulkan.VkCommandBatch(capacity, region.getId());
+        }
+
+        if (this.prefersIndirect) {
+            return new IndirectMultiDrawBatch(capacity, cullable && this.gpuCulling);
+        } else {
+            return new DirectMultiDrawBatch(capacity);
+        }
     }
 
     /**
@@ -38,7 +87,7 @@ public final class BatchAssembler {
      *
      * @param useBlockFaceCulling whether the caller wants face culling; already false for sorted passes
      */
-    public static MultiDrawBatch fillRegion(RenderRegion region,
+    public MultiDrawBatch fillRegion(RenderRegion region,
                                   SectionRenderDataStorage storage,
                                   ChunkRenderList renderList,
                                   CameraTransform camera,
@@ -58,14 +107,14 @@ public final class BatchAssembler {
             // Sorted passes keep the FULL layout: real per-facing index offsets, so no merging is possible, and no
             // culling is applied. In practice only UNASSIGNED is ever populated.
             // We need one command per section count and facing.
-            var batch = createBatch(sectionCount * ModelQuadFacing.COUNT);
+            var batch = createBatch(region, sectionCount * ModelQuadFacing.COUNT);
             fillSorted(batch, storage, sections, sectionCount, reverse, primitiveType);
             return batch;
         }
 
         if (!useBlockFaceCulling) {
             // Every facing visible everywhere: one run (and command) covering the whole section.
-            var batch = createBatch(sectionCount);
+            var batch = createBatch(region, sectionCount, true);
             fillSingleRun(batch, storage, sections, sectionCount, reverse, primitiveType, 0, ModelQuadFacing.COUNT - 1);
             return batch;
         }
@@ -75,7 +124,7 @@ public final class BatchAssembler {
         int uniformMask = uniformCullMask(region, camera);
 
         if (uniformMask == MASK_NOT_UNIFORM) {
-            var batch = createBatch(sectionCount * ModelQuadFacing.COUNT);
+            var batch = createBatch(region, sectionCount * ModelQuadFacing.COUNT, true);
             fillPerSectionRuns(batch, region, storage, sections, sectionCount, reverse, primitiveType, camera);
             return batch;
         }
@@ -87,7 +136,7 @@ public final class BatchAssembler {
             return null;
         }
 
-        var batch = createBatch(sectionCount * runCount);
+        var batch = createBatch(region, sectionCount * runCount, true);
         if (runCount == 1) {
             fillSingleRun(batch, storage, sections, sectionCount, reverse, primitiveType,
                     runFirst(runs, 0), runLast(runs, 0));
@@ -100,9 +149,14 @@ public final class BatchAssembler {
     @FunctionalInterface
     public interface TessellationProvider {
         GlTessellation getTessellation(CommandList commandList, RenderRegion region, TerrainRenderPass pass);
+
+        /** Velox: the tessellation for a batch drawn with the 16-bit shared index buffer ({@code -Dvelox.u16Indices}). */
+        default GlTessellation getTessellation(CommandList commandList, RenderRegion region, TerrainRenderPass pass, boolean shortIndices) {
+            return this.getTessellation(commandList, region, pass);
+        }
     }
 
-    public static CachedBatch createCachedBatch(RenderRegion region,
+    public CachedBatch createCachedBatch(RenderRegion region,
                                                 SectionRenderDataStorage storage,
                                                 ChunkRenderList renderList,
                                                 CameraTransform camera,
@@ -118,7 +172,10 @@ public final class BatchAssembler {
             batch.upload(commandList);
 
             if (!batch.isEmpty()) {
-                tessellation = tessellationProvider.getTessellation(commandList, region, pass);
+                // Velox: 16-bit indices when every command fits (-Dvelox.u16Indices)
+                boolean shortIndices = org.taumc.velox.terrain.index.ShortIndices.applies(pass, batch.getIndexBufferSize());
+                batch.veloxSetShortIndices(shortIndices);
+                tessellation = tessellationProvider.getTessellation(commandList, region, pass, shortIndices);
             }
         }
 
@@ -139,6 +196,9 @@ public final class BatchAssembler {
                 intervalMin(intervalZ), intervalMax(intervalZ));
     }
 
+    public boolean prefersIndirect() {
+        return this.prefersIndirect;
+    }
 
     /**
      * {@return the cull mask that every section in the region shares, or {@link #MASK_NOT_UNIFORM} if they differ}
@@ -347,6 +407,7 @@ public final class BatchAssembler {
 
         for (int i = 0; i < sectionCount; i++, cursor += step) {
             long pMeshData = pBase + ((sections[cursor] & 0xFF) * stride);
+            batch.veloxBeginSection(sections[cursor] & 0xFF);
 
             int start = SectionRenderDataUnsafe.Strategy.COMPACT.getVertexOffset(pMeshData, firstFacing);
             int end = SectionRenderDataUnsafe.Strategy.COMPACT.getRunVertexEnd(pMeshData, lastFacing, primitiveType);
@@ -371,6 +432,7 @@ public final class BatchAssembler {
 
         for (int i = 0; i < sectionCount; i++, cursor += step) {
             long pMeshData = pBase + ((sections[cursor] & 0xFF) * stride);
+            batch.veloxBeginSection(sections[cursor] & 0xFF);
             int sectionStart = batch.size();
             int previousEnd = 0;
 
@@ -417,6 +479,7 @@ public final class BatchAssembler {
                     originZ + LocalSectionIndex.unpackZ(sectionIndex));
 
             long pMeshData = pBase + (sectionIndex * stride);
+            batch.veloxBeginSection(sectionIndex);
             int sectionStart = batch.size();
             int previousEnd = 0;
 

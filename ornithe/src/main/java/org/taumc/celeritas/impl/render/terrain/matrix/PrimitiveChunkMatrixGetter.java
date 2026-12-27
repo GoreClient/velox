@@ -1,22 +1,21 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: reuses its matrices; reads them through Velox's read-back cache (-Dvelox.noGlGet).
 package org.taumc.celeritas.impl.render.terrain.matrix;
 
-import com.mojang.blaze3d.platform.MemoryTracker;
 import org.embeddedt.embeddium.impl.render.chunk.ChunkRenderMatrices;
 import org.joml.Matrix4f;
-import org.lwjgl.opengl.GL11;
-
-import java.nio.FloatBuffer;
+import org.taumc.velox.ornithe.VeloxGlReadback;
 
 public class PrimitiveChunkMatrixGetter {
-    private static final FloatBuffer PROJECTION = MemoryTracker.createFloatBuffer(16);
-    private static final FloatBuffer MODELVIEW = MemoryTracker.createFloatBuffer(16);
+    // Velox: the chunk renderer uploads the matrices as uniforms straight away and keeps no reference to them, so one
+    // instance of each is reused. Render thread only.
+    private static final Matrix4f PROJECTION_MATRIX = new Matrix4f();
+    private static final Matrix4f MODELVIEW_MATRIX = new Matrix4f();
+    private static final ChunkRenderMatrices MATRICES = new ChunkRenderMatrices(PROJECTION_MATRIX, MODELVIEW_MATRIX);
 
     public static ChunkRenderMatrices getMatrices() {
-        GL11.glGetFloat(GL11.GL_PROJECTION_MATRIX, PROJECTION);
-        GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, MODELVIEW);
-        return new ChunkRenderMatrices(
-                new Matrix4f(PROJECTION),
-                new Matrix4f(MODELVIEW)
-        );
+        // Velox: by default the same two glGetFloat calls as upstream (now in VeloxGlReadback); with
+        // -Dvelox.noGlGet=on, the matrices vanilla read for its frustum this frame
+        VeloxGlReadback.MATRICES.get(PROJECTION_MATRIX, MODELVIEW_MATRIX);
+        return MATRICES;
     }
 }

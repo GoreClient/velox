@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: hooks for the program binary cache and precompiling (handles, wrapping a linked program).
 package org.embeddedt.embeddium.impl.gl.shader;
 
 import org.taumc.celeritas.lwjgl.GL20;
@@ -41,12 +42,17 @@ public class GlProgram<T> extends GlObject implements ShaderBindingContext {
         return new Builder(identifier);
     }
 
+    /** Velox: wraps a program that is already linked, such as one loaded from Velox's program binary cache. */
+    public static <U> GlProgram<U> fromLinked(int program, Function<ShaderBindingContext, U> factory) {
+        return new GlProgram<>(program, factory);
+    }
+
     public void bind() {
         LWJGL.glUseProgram(this.handle());
     }
 
     public void unbind() {
-        LWJGL.glUseProgram(0);
+        LWJGL.glUseProgram(org.taumc.velox.fullscreen.ShadedVignette.baseProgram());
     }
 
     @Override
@@ -86,6 +92,11 @@ public class GlProgram<T> extends GlObject implements ShaderBindingContext {
         public Builder(String name) {
             this.name = name;
             this.program = LWJGL.glCreateProgram();
+        }
+
+        /** Velox: the program object, e.g. to set parameters before linking. */
+        public int handle() {
+            return this.program;
         }
 
         public Builder attachShader(GlShader shader) {
@@ -162,6 +173,11 @@ public class GlProgram<T> extends GlObject implements ShaderBindingContext {
             this.name = name;
             this.program = program;
             this.shaders = shaders;
+        }
+
+        /** Velox: the program object, e.g. to ask whether the driver has finished linking it. */
+        public int handle() {
+            return this.program;
         }
 
         /**

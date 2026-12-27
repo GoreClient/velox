@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "gore_vulkan",
+  "version": "0.1.0",
+  "name": "Gore Vulkan",
+  "environment": "client",
+  "entrypoints": { "preLaunch": [ "gg.gore.vulkan.Engine" ] },
+  "depends": { "pylon": "*" }
+}

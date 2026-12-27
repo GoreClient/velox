@@ -41,6 +41,11 @@ sourceSets {
     main {
         compileClasspath += lwjglCommon.output
     }
+    // Velox tests include the platform-neutral bridge contracts.
+    test {
+        compileClasspath += lwjglCommon.output
+        runtimeClasspath += lwjglCommon.output
+    }
     jmh {
         compileClasspath += main.output
         compileClasspath += main.compileClasspath

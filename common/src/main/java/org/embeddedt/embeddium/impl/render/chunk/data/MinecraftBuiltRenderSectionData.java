@@ -14,6 +14,8 @@ public class MinecraftBuiltRenderSectionData<SPRITE, BLOCKENTITY> extends BuiltR
     public Collection<SPRITE> animatedSprites = new ObjectOpenHashSet<>();
     public List<BLOCKENTITY> culledBlockEntities = new ArrayList<>();
     public List<BLOCKENTITY> globalBlockEntities = new ArrayList<>();
+    /** Velox: bounds of globalBlockEntities, filled in by the front end when it first needs them. */
+    public int[] globalBounds;
 
     @Override
     public void bake() {

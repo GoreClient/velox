@@ -86,7 +86,6 @@ plugins {
 
 rootProject.name = "celeritas"
 
-includeBuild("plugins/celeritas-mdg-plugin")
 include("common")
 
 val versionFilter: (String) -> Boolean =

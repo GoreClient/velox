@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: optional compact vertex format (velox.compactVertices).
 package org.taumc.celeritas.impl.render.terrain;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
@@ -56,7 +57,7 @@ public class PrimitiveRenderPassConfigurationBuilder {
         builder.pipelineState(new PrimitivePipelineState(pass, disableBlend));
         //? if <1.0.0-beta.8.1
         //builder.hasNoLightmap(true);
-        builder.vertexType(ChunkMeshFormats.VANILLA_LIKE).primitiveType(QuadPrimitiveType.TRIANGULATED);
+        builder.vertexType(org.taumc.velox.terrain.TerrainVertexFormatChoice.forLegacyFrontEnd()).primitiveType(QuadPrimitiveType.TRIANGULATED);
         return builder;
     }
 
@@ -79,8 +80,8 @@ public class PrimitiveRenderPassConfigurationBuilder {
                 .build();
         TRANSLUCENT_MATERIAL = new Material(TRANSLUCENT_PASS, AlphaCutoffParameter.ZERO, true);
         SOLID_MATERIAL = new Material(SOLID_PASS, AlphaCutoffParameter.ZERO, true);
-        CUTOUT_MIPPED_MATERIAL = new Material(CUTOUT_MIPPED_PASS, AlphaCutoffParameter.ONE_TENTH, true);
-        CUTOUT_MATERIAL = new Material(CUTOUT_MIPPED_PASS, AlphaCutoffParameter.ONE_TENTH, false);
+        CUTOUT_MIPPED_MATERIAL = new Material(CUTOUT_MIPPED_PASS, AlphaCutoffParameter.HALF, true);
+        CUTOUT_MATERIAL = new Material(CUTOUT_MIPPED_PASS, AlphaCutoffParameter.HALF, false);
     }
 
     public static RenderPassConfiguration<?> build(ChunkVertexType vertexType) {

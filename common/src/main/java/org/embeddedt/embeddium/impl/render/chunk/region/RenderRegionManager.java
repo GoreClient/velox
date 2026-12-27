@@ -1,3 +1,5 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-16: staging path override (-Dvelox.stagingPath); 2026-12-17: optional page arena and region slots (-Dvelox.pageArena, -Dvelox.pageMultidraw); staging self-calibration (-Dvelox.calibrateStaging).
+// Modified by Velox (a fork of Celeritas), 2026-12-24: terrain memory of the Vulkan renderer in place of a staging buffer (-Dgore.vulkan=true).
 package org.embeddedt.embeddium.impl.render.chunk.region;
 
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
@@ -18,6 +20,7 @@ import org.embeddedt.embeddium.impl.render.chunk.compile.executor.ChunkJobResult
 import org.embeddedt.embeddium.impl.render.chunk.data.BuiltSectionMeshParts;
 import org.embeddedt.embeddium.impl.render.chunk.terrain.TerrainRenderPass;
 import org.jetbrains.annotations.NotNull;
+import org.taumc.velox.terrain.StagingPathChoice;
 
 import java.util.*;
 
@@ -32,10 +35,28 @@ public class RenderRegionManager {
 
     private final int commonVertexStride;
 
+    // Velox: shared geometry pages (null when -Dvelox.pageArena is off), and the region-slot bits written into
+    // vertices (0 when -Dvelox.pageMultidraw is off or a pass can't carry them)
+    @org.jetbrains.annotations.Nullable
+    private final org.taumc.velox.terrain.page.VeloxPageArena pageArena;
+    private final int pageSlotBits;
+
     public RenderRegionManager(CommandList commandList, RenderPassConfiguration<?> renderPassConfiguration) {
-        this.stagingBuffer = createStagingBuffer(commandList);
         this.renderPassConfiguration = renderPassConfiguration;
         this.commonVertexStride = computeCommonVertexStride(renderPassConfiguration);
+        this.stagingBuffer = org.taumc.velox.vulkan.VkMode.ACTIVE
+                ? new org.taumc.velox.vulkan.VkTerrainMemory(this.commonVertexStride) : createStagingBuffer(commandList);
+
+        this.pageSlotBits = org.taumc.velox.terrain.page.VeloxPages.configure(renderPassConfiguration);
+        this.pageArena = org.taumc.velox.VeloxTerrainTuning.PAGE_ARENA
+                ? new org.taumc.velox.terrain.page.VeloxPageArena(this.commonVertexStride,
+                        org.taumc.velox.VeloxTerrainTuning.PAGE_MIB * 1024L * 1024L, this.pageSlotBits)
+                : null;
+    }
+
+    /** Velox: the page arena, or null when it is off. */
+    public @org.jetbrains.annotations.Nullable org.taumc.velox.terrain.page.VeloxPageArena getPageArena() {
+        return this.pageArena;
     }
 
     /**
@@ -49,8 +70,15 @@ public class RenderRegionManager {
                 .reduce(1, MathUtil::lcm);
     }
 
+    private int veloxUpdates;
+
     public void update() {
         this.stagingBuffer.flip();
+
+        // Velox: this only frees what emptied regions still hold, so a few frames later is as good
+        if (this.pageArena == null && (++this.veloxUpdates & 15) != 0) {
+            return;
+        }
 
         try (CommandList commandList = RenderDevice.INSTANCE.createCommandList()) {
             Iterator<RenderRegion> it = this.regions.values()
@@ -69,7 +97,44 @@ public class RenderRegionManager {
                     this.nextFreeId = Math.min(this.nextFreeId, region.getId());
                 }
             }
+
+            if (this.pageArena != null) {
+                this.compactPages(commandList);
+            }
         }
+    }
+
+    /**
+     * Velox: empties the least-used page a few regions per frame (moving each region's span to another page,
+     * compacted), then frees pages that hold nothing.
+     */
+    private void compactPages(CommandList commandList) {
+        var page = this.pageArena.pickPageToEmpty();
+
+        if (page != null) {
+            long budget = org.taumc.velox.VeloxTerrainTuning.PAGE_MOVE_KIB_PER_FRAME * 1024L;
+
+            for (RenderRegion region : this.regions.values()) {
+                var resources = region.getResources();
+
+                if (resources == null) {
+                    continue;
+                }
+
+                long moved = resources.getGeometryArena().relocateOutOf(commandList, page);
+
+                if (moved >= 0) {
+                    region.refresh(commandList);
+                    budget -= moved;
+
+                    if (budget <= 0) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        this.pageArena.deleteEmptyPages(commandList);
     }
 
     public void uploadMeshes(CommandList commandList, Collection<ChunkJobResult.Success<? extends ChunkTaskOutput>> results, Runnable graphUpdateTrigger) {
@@ -148,6 +213,20 @@ public class RenderRegionManager {
 
             var resources = region.createResources(commandList);
 
+            // Velox: page multidraw names each vertex's region by its slot in the page; the region keeps that slot
+            // number wherever its span moves, so it can be written now
+            if (pageSlotBits > 0) {
+                int slot = resources.getGeometryArena().getPageSlot();
+
+                for (PendingSectionUpload upload : uploads) {
+                    if (upload instanceof PendingMeshRebuildUpload meshUpload && meshUpload.vertexUpload() != null) {
+                        org.taumc.velox.terrain.page.VertexSlotPatcher.patch(
+                                meshUpload.vertexUpload().getDataBuffer().getDirectBuffer(),
+                                meshUpload.pass().vertexType(), slot);
+                    }
+                }
+            }
+
             boolean bufferChanged = resources.getGeometryArena().upload(commandList, uploads.stream()
                     .map(PendingSectionUpload::vertexUpload).filter(Objects::nonNull));
 
@@ -181,7 +260,7 @@ public class RenderRegionManager {
                 }
             }
 
-            region.removeEmptyStorages();
+            region.removeEmptyStorages(commandList);
 
             if (region.getPassSetUpdateCount() != previousPassCookie) {
                 graphUpdateTrigger.run();
@@ -208,6 +287,10 @@ public class RenderRegionManager {
 
         this.regions.clear();
         this.stagingBuffer.delete(commandList);
+
+        if (this.pageArena != null) {
+            this.pageArena.delete(commandList);
+        }
     }
 
     public Collection<RenderRegion> getLoadedRegions() {
@@ -237,7 +320,7 @@ public class RenderRegionManager {
         var instance = this.regions.get(key);
 
         if (instance == null) {
-            this.regions.put(key, instance = new RenderRegion(x, y, z, this.getNextId(), this.stagingBuffer, this.commonVertexStride));
+            this.regions.put(key, instance = new RenderRegion(x, y, z, this.getNextId(), this.stagingBuffer, this.commonVertexStride, this.pageArena));
         }
 
         return instance;
@@ -266,7 +349,8 @@ public class RenderRegionManager {
 
 
     private static StagingBuffer createStagingBuffer(CommandList commandList) {
-        if (MappedStagingBuffer.isSupported(RenderDevice.INSTANCE)) {
+        if (StagingPathChoice.useMapped(MappedStagingBuffer.isSupported(RenderDevice.INSTANCE))
+                && !org.taumc.velox.terrain.staging.StagingCalibrator.prefersFallback(commandList)) {
             return new MappedStagingBuffer(commandList);
         }
 

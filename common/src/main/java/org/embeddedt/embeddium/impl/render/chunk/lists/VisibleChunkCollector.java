@@ -42,7 +42,7 @@ public class VisibleChunkCollector implements OcclusionCuller.Visitor {
         this.lattice = lattice;
         this.frame = frame;
 
-        this.sortedRenderLists = new ObjectArrayList<>();
+        this.sortedRenderLists = new ObjectArrayList<>(Math.min(32, regionIdsLength));
         this.sortedRebuildLists = new EnumMap<>(ChunkUpdateType.class);
         this.rebuildQueueOverflowCounts = new int[ChunkUpdateType.VALUES.length];
         this.rebuildCandidates = new LongArrayList[ChunkUpdateType.VALUES.length];

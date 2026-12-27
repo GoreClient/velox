@@ -9,23 +9,31 @@ import org.jetbrains.annotations.Nullable;
 
 public class ChunkRenderList {
     private final RenderRegion region;
+    private static final byte[] EMPTY = new byte[0];
 
-    private final byte[] sectionsWithGeometry = new byte[RenderRegion.REGION_SIZE];
+    private byte[] sectionsWithGeometry = EMPTY;
     private int sectionsWithGeometryCount = 0;
 
-    private final byte[] sectionsWithSprites = new byte[RenderRegion.REGION_SIZE];
+    private byte[] sectionsWithSprites = EMPTY;
     private int sectionsWithSpritesCount = 0;
 
-    private final byte[] sectionsWithEntities = new byte[RenderRegion.REGION_SIZE];
+    private byte[] sectionsWithEntities = EMPTY;
     private int sectionsWithEntitiesCount = 0;
 
-    private final byte[] sectionsNeedingDynamicSort = new byte[RenderRegion.REGION_SIZE];
+    private byte[] sectionsNeedingDynamicSort = EMPTY;
     private int sectionsNeedingDynamicSortCount = 0;
 
     private int size;
 
     public ChunkRenderList(RenderRegion region) {
         this.region = region;
+    }
+
+    // A view can be in use by the render thread while a new search builds its own
+    // lists. Share only the empty array. Never recycle a published list's storage.
+    private static byte[] grow(byte[] data) {
+        return data.length == 0 ? new byte[8]
+                : java.util.Arrays.copyOf(data, Math.min(RenderRegion.REGION_SIZE, data.length * 2));
     }
 
     public void add(int index, int flags) {
@@ -35,17 +43,33 @@ public class ChunkRenderList {
 
         this.size++;
 
-        this.sectionsWithGeometry[this.sectionsWithGeometryCount] = (byte) index;
-        this.sectionsWithGeometryCount += (flags >>> RenderVisualsService.HAS_BLOCK_GEOMETRY) & 1;
+        if ((flags & (1 << RenderVisualsService.HAS_BLOCK_GEOMETRY)) != 0) {
+            if (this.sectionsWithGeometryCount == this.sectionsWithGeometry.length) {
+                this.sectionsWithGeometry = grow(this.sectionsWithGeometry);
+            }
+            this.sectionsWithGeometry[this.sectionsWithGeometryCount++] = (byte) index;
+        }
 
-        this.sectionsWithSprites[this.sectionsWithSpritesCount] = (byte) index;
-        this.sectionsWithSpritesCount += (flags >>> RenderVisualsService.HAS_SPRITES) & 1;
+        if ((flags & (1 << RenderVisualsService.HAS_SPRITES)) != 0) {
+            if (this.sectionsWithSpritesCount == this.sectionsWithSprites.length) {
+                this.sectionsWithSprites = grow(this.sectionsWithSprites);
+            }
+            this.sectionsWithSprites[this.sectionsWithSpritesCount++] = (byte) index;
+        }
 
-        this.sectionsWithEntities[this.sectionsWithEntitiesCount] = (byte) index;
-        this.sectionsWithEntitiesCount += (flags >>> RenderVisualsService.HAS_BLOCK_ENTITIES) & 1;
+        if ((flags & (1 << RenderVisualsService.HAS_BLOCK_ENTITIES)) != 0) {
+            if (this.sectionsWithEntitiesCount == this.sectionsWithEntities.length) {
+                this.sectionsWithEntities = grow(this.sectionsWithEntities);
+            }
+            this.sectionsWithEntities[this.sectionsWithEntitiesCount++] = (byte) index;
+        }
 
-        this.sectionsNeedingDynamicSort[this.sectionsNeedingDynamicSortCount] = (byte) index;
-        this.sectionsNeedingDynamicSortCount += (flags >>> RenderVisualsService.NEEDS_DYNAMIC_SORT) & 1;
+        if ((flags & (1 << RenderVisualsService.NEEDS_DYNAMIC_SORT)) != 0) {
+            if (this.sectionsNeedingDynamicSortCount == this.sectionsNeedingDynamicSort.length) {
+                this.sectionsNeedingDynamicSort = grow(this.sectionsNeedingDynamicSort);
+            }
+            this.sectionsNeedingDynamicSort[this.sectionsNeedingDynamicSortCount++] = (byte) index;
+        }
     }
 
     public @Nullable ByteIterator sectionsNeedingDynamicSortIterator() {

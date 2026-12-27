@@ -1,0 +1,11 @@
+Gore Vulkan
+The engine (natives/gore_vk.dll) and its Java classes: GNU Lesser General Public License 3.0 (LGPL-3.0-only).
+The text of the licence comes with the client, beside the notices of the Celeritas renderer.
+
+Inside gore_vk.dll:
+- Rust standard library: MIT or Apache-2.0, The Rust Project Developers
+- LLVM libunwind: Apache-2.0 with LLVM exceptions
+- Vulkan headers, from which the constants and structures are made: Apache-2.0, The Khronos Group Inc.
+
+natives/shaderc.dll: shaderc with glslang and SPIRV-Tools, Apache-2.0 and others, Google Inc. and The Khronos Group Inc.
+Its full licence text is in LICENSE-shaderc.txt beside this file.

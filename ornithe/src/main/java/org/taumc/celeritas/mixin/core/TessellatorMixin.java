@@ -1,28 +1,28 @@
 package org.taumc.celeritas.mixin.core;
 
 //? if <1.8 {
-import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.Tessellator;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.taumc.celeritas.impl.extensions.TessellatorExtension;
 
-@Mixin(BufferBuilder.class)
+@Mixin(Tessellator.class)
 public abstract class TessellatorMixin implements TessellatorExtension {
     @Shadow
     protected abstract void clear();
 
     @Shadow
-    private int[] buffer;
+    private int[] vertexBuffer;
 
     @Shadow
     private int vertexCount;
 
     @Shadow
-    private boolean tessellating;
+    private boolean tesselating;
 
     @Override
     public int[] celeritas$getRawBuffer() {
-        return buffer;
+        return vertexBuffer;
     }
 
     @Override
@@ -32,7 +32,7 @@ public abstract class TessellatorMixin implements TessellatorExtension {
 
     @Override
     public void celeritas$reset() {
-        this.tessellating = false;
+        this.tesselating = false;
         this.clear();
     }
 }

@@ -45,7 +45,8 @@ val versionDataMap = mapOf(
 
 val isClientServerSplit = stonecutter.eval(project.name, "<1.3")
 
-val featherVersion = if(isClientServerSplit) 23 else 28
+// Velox local Gore compatibility build: use the same Ornithe intermediary generation.
+val featherVersion = if (project.name == "1.8.9" || project.name == "1.7.10") 1 else if(isClientServerSplit) 23 else 28
 val versionData = versionDataMap.getOrDefault(project.name, VersionData(project.name))
 
 base.archivesName = "celeritas-fabriclike-mc${versionData.uniminedVersion.replace(Regex("^1\\."), "")}"
@@ -66,6 +67,7 @@ loom {
 }
 
 ploceus {
+    if (project.name == "1.8.9" || project.name == "1.7.10") setIntermediaryGeneration(2)
     if (isClientServerSplit) {
         clientOnlyMappings()
     }
@@ -73,7 +75,9 @@ ploceus {
 
 dependencies {
     minecraft("com.mojang:minecraft:${versionData.uniminedVersion}")
-    mappings(ploceus.featherMappings(featherVersion.toString()))
+    if (project.name == "1.8.9") mappings(files(rootProject.file("velox-gen2-v3.jar")))
+    else if (project.name == "1.7.10") mappings(files(rootProject.file("velox-gen2-1710.jar")))
+    else mappings(ploceus.featherMappings(featherVersion.toString()))
 
     implementation(project(":common")) {
         isTransitive = false
@@ -108,6 +112,7 @@ val shadowJar = tasks.register<ShadowJar>("shadowRemapJar") {
     archiveBaseName = base.archivesName
     archiveClassifier = ""
     configurations = listOf(project.configurations.shadow.get())
+    if (project.name == "1.8.9" || project.name == "1.7.10") from(rootProject.file("ornithe/velox-experimental-189.properties"))
     from(zipTree(remapJarTask.get().archiveFile))
     manifest.from(tasks.named<Jar>("jar").get().manifest)
     mergeServiceFiles()
@@ -146,3 +151,11 @@ tasks.named("genIntellijRuns") {
 }
 
  */
+
+tasks.withType<JavaCompile>().configureEach { options.compilerArgs.addAll(listOf("-Xmaxerrs", "2000")) }
+
+// These two accessors only exist for 1.8.9; without their classes Mixin logs an error for each at every start.
+if (project.name == "1.7.10") tasks.named<ProcessResources>("processResources") {
+    inputs.property("veloxAccessorsLeftOut", true)
+    filesMatching("mixins.velox-platform.json") { filter { line: String -> if (line.contains("VeloxModelPartAccess") || line.contains("VeloxOutlineAccess")) "" else line } }
+}

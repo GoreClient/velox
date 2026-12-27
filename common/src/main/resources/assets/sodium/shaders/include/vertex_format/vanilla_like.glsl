@@ -1,3 +1,5 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: decodes the region slot for page multidraw (VELOX_PAGE_SLOTS)
+// and the tiling of greedy-merged quads (VELOX_GREEDY).
 vec3 _vert_decode_position(vec3 pos_id) {
     return pos_id;
 }
@@ -20,7 +22,24 @@ void _vert_init() {
 
     uint packed_draw_params = (a_LightCoord & 0xFFFFu);
     // Vertex Material
+#ifdef VELOX_PAGE_SLOTS
+    // Velox: materials use bits 0-2; bits 3-7 hold the region slot
+    _material_params = (packed_draw_params) & 0x7u;
+    _velox_region_slot = (packed_draw_params >> 3) & 0x1Fu;
+#elif defined(VELOX_GREEDY)
+    // Velox: bit 7 marks a greedy-merged quad, whose color correction bytes hold its tiling (GreedyTiling)
+    _material_params = (packed_draw_params) & 0x7Fu;
+
+    if ((packed_draw_params & 0x80u) != 0u) {
+        vec4 tile = floor(a_RdhFactor * 127.0 + 0.5);
+        _velox_tile = vec4(tile.xy, exp2(-tile.zw));
+        _vert_rdh_factor = vec4(0.0);
+    } else {
+        _velox_tile = vec4(0.0);
+    }
+#else
     _material_params = (packed_draw_params) & 0xFFu;
+#endif
 
     // Vertex Mesh ID
     _draw_id  = (packed_draw_params >> 8) & 0xFFu;

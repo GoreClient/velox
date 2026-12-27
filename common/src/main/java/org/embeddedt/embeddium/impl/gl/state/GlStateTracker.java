@@ -1,3 +1,4 @@
+// Velox hybrid, 2026-12-20. Adapted from the Gore 1.8.9 Celeritas Gen 2 patch (LGPL-3.0).
 package org.embeddedt.embeddium.impl.gl.state;
 
 import org.embeddedt.embeddium.impl.gl.array.GlVertexArray;
@@ -12,9 +13,12 @@ public class GlStateTracker {
 
     private final int[] bufferState = new int[GlBufferTarget.COUNT];
     private int vertexArrayState;
+    // Preserve global bindings across VAO switches. The element array belongs to the VAO.
+    private static final boolean REUSE = Boolean.getBoolean("wiped.performance.glState")
+            && !"false".equalsIgnoreCase(System.getProperty("velox.goreBuffers"));
 
     public GlStateTracker() {
-
+        clear();
     }
 
     public void notifyVertexArrayDeleted(GlVertexArray vertexArray) {
@@ -32,7 +36,7 @@ public class GlStateTracker {
     }
 
     public boolean makeBufferActive(GlBufferTarget target, @Nullable GlBuffer buffer) {
-        int handle = buffer == null ? UNASSIGNED_HANDLE : buffer.handle();
+        int handle = buffer == null ? 0 : buffer.handle();
 
         boolean changed = this.bufferState[target.ordinal()] != handle;
 
@@ -50,7 +54,11 @@ public class GlStateTracker {
         if (changed) {
             this.vertexArrayState = handle;
 
-            Arrays.fill(this.bufferState, UNASSIGNED_HANDLE);
+            if (REUSE) {
+                this.bufferState[GlBufferTarget.ELEMENT_BUFFER.ordinal()] = UNASSIGNED_HANDLE;
+            } else {
+                Arrays.fill(this.bufferState, UNASSIGNED_HANDLE);
+            }
         }
 
         return changed;
@@ -59,5 +67,9 @@ public class GlStateTracker {
     public void clear() {
         Arrays.fill(this.bufferState, -1);
         this.vertexArrayState = -1;
+    }
+
+    public boolean needsArrayUnbind() {
+        return !REUSE || this.makeBufferActive(GlBufferTarget.ARRAY_BUFFER, null);
     }
 }

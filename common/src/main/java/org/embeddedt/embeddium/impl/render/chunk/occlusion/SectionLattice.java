@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: read accessors for Velox's two-rate visibility filter.
 package org.embeddedt.embeddium.impl.render.chunk.occlusion;
 
 import grondag.bitraster.PackedBox;
@@ -298,6 +299,28 @@ public final class SectionLattice {
      */
     public RenderSection sectionAt(int latticeIndex) {
         return this.latticeSection[latticeIndex];
+    }
+
+    /**
+     * Velox: the lattice index of the section installed at a world section position, or -1 when none is installed
+     * there (unloaded, outside the window, or no window yet). Read-only; safe while a search is running.
+     */
+    public int installedIndexOf(int x, int y, int z) {
+        return this.installedIndex(x, y, z);
+    }
+
+    /**
+     * Velox: the collector's compact metadata for an installed cell, as the search would pass it to a visitor now.
+     */
+    public int compactMetaAt(int latticeIndex) {
+        return PackedSectionMetadata.toCompactMeta(this.sectionMeta[latticeIndex]);
+    }
+
+    /**
+     * Velox: the region id of an installed cell, as the search would pass it to a visitor now.
+     */
+    public int regionIdAt(int latticeIndex) {
+        return this.regionOfCell[latticeIndex];
     }
 
     /**

@@ -1,3 +1,5 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: optional paged mode (-Dvelox.pageArena): the arena is a span of a shared page buffer.
+// Modified by Velox (a fork of Celeritas), 2026-12-24: base class for arenas without a buffer of their own (-Dgore.vulkan=true).
 package org.embeddedt.embeddium.impl.gl.arena;
 
 import org.embeddedt.embeddium.impl.gl.arena.staging.StagingBuffer;
@@ -5,6 +7,9 @@ import org.embeddedt.embeddium.impl.gl.buffer.GlBuffer;
 import org.embeddedt.embeddium.impl.gl.buffer.GlBufferUsage;
 import org.embeddedt.embeddium.impl.gl.buffer.GlMutableBuffer;
 import org.embeddedt.embeddium.impl.gl.device.CommandList;
+import org.jetbrains.annotations.Nullable;
+import org.taumc.velox.terrain.page.PageCompactionPlanner;
+import org.taumc.velox.terrain.page.VeloxPageArena;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -34,6 +39,15 @@ public class GlBufferArena {
     private final int stride;
     private final int minimumCapacity;
 
+    // Velox: paged mode. Segment offsets are absolute within the page buffer, so base vertices need no adjustment.
+    @Nullable
+    private final VeloxPageArena pages;
+    @Nullable
+    private VeloxPageArena.Span span;
+    private int pageSlot = -1;
+    // Bumped whenever segments move without the buffer object changing (a move within the same page)
+    private int layoutGeneration;
+
     public GlBufferArena(CommandList commands, int stride, int minimumCapacityBytes, StagingBuffer stagingBuffer) {
         if (stride <= 0) {
             throw new IllegalArgumentException("Stride must be positive");
@@ -49,9 +63,166 @@ public class GlBufferArena {
         commands.allocateStorage(this.arenaBuffer, 0L, BUFFER_USAGE);
 
         this.stagingBuffer = stagingBuffer;
+        this.pages = null;
+    }
+
+    /** Velox: for {@link VkBufferArena}, which overrides everything that touches the buffer. */
+    protected GlBufferArena(int stride) {
+        this.stride = stride;
+        this.minimumCapacity = 0;
+        this.stagingBuffer = null;
+        this.pages = null;
+    }
+
+    /**
+     * Velox: an arena that lives in a span of {@code pages} (see {@link VeloxPageArena}). Starts with a span of the
+     * minimum capacity, so it has a buffer and (with page multidraw) a region slot from the start.
+     */
+    public GlBufferArena(CommandList commands, int stride, int minimumCapacityBytes, StagingBuffer stagingBuffer,
+                         VeloxPageArena pages) {
+        if (stride <= 0 || stride != pages.stride()) {
+            throw new IllegalArgumentException("Stride must be positive and match the page arena's");
+        }
+
+        this.stride = stride;
+        this.minimumCapacity = Math.max(1, this.elementsFor(minimumCapacityBytes));
+        this.stagingBuffer = stagingBuffer;
+        this.pages = pages;
+
+        this.span = pages.allocate(commands, this.minimumCapacity, -1, null, null);
+        this.pageSlot = this.span.slot();
+        this.arenaBuffer = this.span.page().buffer();
+        this.capacity = this.minimumCapacity;
+
+        this.head = new GlBufferSegment(this, this.span.offset(), this.capacity);
+        this.head.setFree(true);
+    }
+
+    /** Velox: whether this arena lives in a page. */
+    public boolean isPaged() {
+        return this.pages != null;
+    }
+
+    /** Velox: the page this arena's span is in, or null when not paged. */
+    public @Nullable VeloxPageArena.Page getPage() {
+        return this.span == null ? null : this.span.page();
+    }
+
+    /** Velox: the region slot this arena holds in its page, or -1. */
+    public int getPageSlot() {
+        return this.pageSlot;
+    }
+
+    /** Velox: the size of the buffer object this arena's segments live in, in bytes. */
+    public long getBufferObjectBytes() {
+        return this.span != null ? this.span.page().bytes() : this.getDeviceAllocatedMemoryL();
+    }
+
+    /**
+     * Velox: moves this arena's span out of {@code page} (compacting it, and giving back slack), for emptying that
+     * page. {@return the bytes copied, or -1 if the arena isn't in that page}
+     */
+    public long relocateOutOf(CommandList commandList, VeloxPageArena.Page page) {
+        if (this.span == null || this.span.page() != page) {
+            return -1;
+        }
+
+        int target = PageCompactionPlanner.relocatedLength(this.used, this.capacity, this.minimumCapacity);
+        this.resizePaged(commandList, target, page, false);
+        this.stagingBuffer.flush(commandList);
+
+        return (long) this.used * this.stride;
+    }
+
+    private void resizePaged(CommandList commandList, int newCapacity, @Nullable VeloxPageArena.Page excludePage,
+                             boolean allowInPlace) {
+        var pages = this.pages;
+        var oldSpan = this.span;
+
+        if (newCapacity < this.used) {
+            throw new UnsupportedOperationException("New capacity must be larger than used size");
+        }
+
+        GlBufferSegment last = this.head;
+
+        while (last != null && last.getNext() != null) {
+            last = last.getNext();
+        }
+
+        // Grow in place when the page has room right after the span: nothing moves. The new room is at the end, so
+        // free space may stay split; upload() falls back to a compacting move if what it needs still doesn't fit.
+        if (allowInPlace && excludePage == null && newCapacity > this.capacity && pages.tryGrow(oldSpan, newCapacity)) {
+            int extra = newCapacity - this.capacity;
+
+            if (last != null && last.isFree()) {
+                last.setLength(last.getLength() + extra);
+            } else {
+                GlBufferSegment tailSegment = new GlBufferSegment(this, oldSpan.offset() + this.capacity, extra);
+                tailSegment.setFree(true);
+                tailSegment.setPrev(last);
+
+                if (last != null) {
+                    last.setNext(tailSegment);
+                } else {
+                    this.head = tailSegment;
+                }
+            }
+
+            this.capacity = newCapacity;
+            this.checkAssertions();
+            return;
+        }
+
+        var next = pages.allocate(commandList, newCapacity, this.pageSlot, oldSpan.page(), excludePage);
+
+        int tail = newCapacity - this.used;
+        List<GlBufferSegment> usedSegments = this.getUsedSegments();
+        List<PendingBufferCopyCommand> pendingCopies = this.buildTransferList(usedSegments, next.offset() + tail);
+
+        // Old and new spans never overlap (the old one is still allocated), so copies within one page are allowed
+        for (PendingBufferCopyCommand cmd : pendingCopies) {
+            commandList.copyBufferSubData(oldSpan.page().buffer(), next.page().buffer(),
+                    (long) cmd.readOffset * this.stride,
+                    (long) cmd.writeOffset * this.stride,
+                    (long) cmd.length * this.stride);
+        }
+
+        pages.free(oldSpan, next.page() == oldSpan.page());
+        pages.countMove((long) this.used * this.stride);
+
+        this.span = next;
+        this.pageSlot = next.slot();
+        this.arenaBuffer = next.page().buffer();
+        this.capacity = newCapacity;
+        this.layoutGeneration++;
+
+        if (tail == 0) {
+            this.head = usedSegments.isEmpty() ? null : usedSegments.get(0);
+
+            if (this.head != null) {
+                this.head.setPrev(null);
+            }
+        } else {
+            this.head = new GlBufferSegment(this, next.offset(), tail);
+            this.head.setFree(true);
+
+            if (usedSegments.isEmpty()) {
+                this.head.setNext(null);
+            } else {
+                this.head.setNext(usedSegments.get(0));
+                this.head.getNext().setPrev(this.head);
+            }
+        }
+
+        this.checkAssertions();
     }
 
     private void resize(CommandList commandList, int newCapacity) {
+        if (this.pages != null) {
+            this.resizePaged(commandList, newCapacity, null, true);
+            return;
+        }
+
         if (this.used > newCapacity) {
             throw new UnsupportedOperationException("New capacity must be larger than used size");
         }
@@ -265,6 +436,17 @@ public class GlBufferArena {
     }
 
     public void delete(CommandList commands) {
+        if (this.pages != null) {
+            // Velox: the buffer is the page's; give the span (and slot) back
+            if (this.span != null) {
+                this.pages.free(this.span, false);
+                this.span = null;
+            }
+
+            this.capacity = -1;
+            return;
+        }
+
         commands.deleteBuffer(this.arenaBuffer);
         this.capacity = -1;
     }
@@ -285,6 +467,7 @@ public class GlBufferArena {
         // Record the buffer object before we start any work
         // If the arena needs to re-allocate a buffer, this will allow us to check and return an appropriate flag
         GlBuffer buffer = this.arenaBuffer;
+        int generation = this.layoutGeneration;
 
         // A linked list is used as we'll be randomly removing elements and want O(1) performance
         List<PendingUpload> queue = stream.collect(Collectors.toCollection(LinkedList::new));
@@ -307,13 +490,24 @@ public class GlBufferArena {
             // Try again to upload any buffers that failed last time
             this.tryUploads(commandList, queue);
 
+            // Velox: a paged arena may have grown in place, leaving its free space in two blocks; compact by moving
+            if (!queue.isEmpty() && this.pages != null) {
+                int stillNeeded = (int)queue.stream()
+                        .mapToLong(upload -> this.elementsFor(upload.getDataBuffer().getLength()))
+                        .sum();
+
+                this.resizePaged(commandList, this.growthTargetFor((long)this.used + stillNeeded), null, false);
+                this.tryUploads(commandList, queue);
+            }
+
             // If we still had failures, something has gone wrong
             if (!queue.isEmpty()) {
                 throw new RuntimeException("Failed to upload all buffers");
             }
         }
 
-        return this.arenaBuffer != buffer;
+        // Velox: in paged mode segments can also move within the same buffer object
+        return this.arenaBuffer != buffer || this.layoutGeneration != generation;
     }
 
     private void tryUploads(CommandList commandList, List<PendingUpload> queue) {
@@ -380,11 +574,12 @@ public class GlBufferArena {
     private void checkAssertions0() {
         GlBufferSegment seg = this.head;
         int used = 0;
+        int base = this.span != null ? this.span.offset() : 0;
 
         while (seg != null) {
-            if (seg.getOffset() < 0) {
+            if (seg.getOffset() < base) {
                 throw new IllegalStateException("segment.start < 0: out of bounds");
-            } else if (seg.getEnd() > this.capacity) {
+            } else if (seg.getEnd() > base + this.capacity) {
                 throw new IllegalStateException("segment.end > arena.capacity: out of bounds");
             }
 

@@ -1,3 +1,5 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-18: fields not final and veloxReuse(), so that
+// org.taumc.velox.render.ViewportPool (-Dvelox.viewportPool, default off) can re-aim a viewport nothing reads any more.
 package org.embeddedt.embeddium.impl.render.viewport;
 
 import org.embeddedt.embeddium.impl.render.viewport.frustum.Frustum;
@@ -11,11 +13,12 @@ import org.joml.Vector3i;
 import org.joml.Vector3ic;
 
 public final class Viewport {
-    private final Frustum frustum;
-    private final CameraTransform transform;
+    // Velox: not final; see veloxReuse.
+    private Frustum frustum;
+    private CameraTransform transform;
 
-    private final Vector3i chunkCoords;
-    private final Vector3i blockCoords;
+    private Vector3i chunkCoords;
+    private Vector3i blockCoords;
 
     private final @Nullable Matrix4fc vpMatrix;
 
@@ -36,6 +39,49 @@ public final class Viewport {
         );
 
         this.blockCoords = new Vector3i(position.x, position.y, position.z, RoundingMode.FLOOR);
+    }
+
+    /**
+     * Velox ({@code -Dvelox.viewportPool}): re-aims this viewport for a new frame, giving the same state as
+     * {@code new Viewport(frustum, new Vector3d(x, y, z))}. Only for a viewport that no search or renderer reads any
+     * more ({@code ViewportPool} checks this) and that has no view-projection matrix. The transform and the coordinate
+     * vectors are replaced, never changed in place, when their values differ, because holders keep them across frames
+     * ({@code RenderSectionManager.cameraBlockPosition} is this viewport's block coordinates).
+     *
+     * @return how many of the three objects (transform, chunk and block coordinates) had to be replaced
+     */
+    public int veloxReuse(Frustum frustum, double x, double y, double z) {
+        if (this.vpMatrix != null) {
+            throw new IllegalStateException("a viewport with a view-projection matrix is not reused");
+        }
+
+        int replaced = 0;
+        this.frustum = frustum;
+
+        CameraTransform transform = this.transform;
+
+        if (transform.x != x || transform.y != y || transform.z != z) {
+            this.transform = new CameraTransform(x, y, z);
+            replaced++;
+        }
+
+        int chunkX = PositionUtil.posToSectionCoord(x);
+        int chunkY = PositionUtil.posToSectionCoord(y);
+        int chunkZ = PositionUtil.posToSectionCoord(z);
+
+        if (this.chunkCoords.x != chunkX || this.chunkCoords.y != chunkY || this.chunkCoords.z != chunkZ) {
+            this.chunkCoords = new Vector3i(chunkX, chunkY, chunkZ);
+            replaced++;
+        }
+
+        Vector3i block = this.blockCoords;
+
+        if (block.x != (int) Math.floor(x) || block.y != (int) Math.floor(y) || block.z != (int) Math.floor(z)) {
+            this.blockCoords = new Vector3i(x, y, z, RoundingMode.FLOOR);
+            replaced++;
+        }
+
+        return replaced;
     }
 
     public boolean isBoxVisible(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {

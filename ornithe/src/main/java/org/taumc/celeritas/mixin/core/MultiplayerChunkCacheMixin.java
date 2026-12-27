@@ -16,11 +16,37 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 //?} else
 @Mixin(net.minecraft.client.world.chunk.MultiplayerChunkCache.class)
 public class MultiplayerChunkCacheMixin {
+    //? if >=1.7 {
+    /*@org.spongepowered.asm.mixin.Unique
+    private final org.taumc.velox.terrain.LoadedChunkWindow<WorldChunk> velox$loaded =
+        new org.taumc.velox.terrain.LoadedChunkWindow<>();
+
+    @org.spongepowered.asm.mixin.injection.Redirect(method = "getChunk(II)Lnet/minecraft/world/chunk/WorldChunk;",
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Long2ObjectHashMap;get(J)Ljava/lang/Object;"),
+            require = 0)
+    private Object velox$lookup(net.minecraft.util.Long2ObjectHashMap map, long key) {
+        WorldChunk hit = velox$loaded.get(key);
+        return hit != null ? hit : map.get(key);
+    }
+
+    @Inject(method = "unloadChunk", at = @At("HEAD"), require = 0)
+    private void velox$forget(int x, int z, CallbackInfo ci) {
+        velox$loaded.record(x, z, null);
+    }
+    @Inject(method = "generateChunk", at = @At("HEAD"))
+    private void velox$replace(int x, int z, CallbackInfoReturnable<WorldChunk> cir) {
+        velox$loaded.record(x, z, null);
+    }
+    *///?}
+
     @Shadow
     private World world;
 
     @Inject(method = "generateChunk", at = @At("RETURN"))
     private void afterLoadChunkFromPacket(int x, int z, CallbackInfoReturnable<WorldChunk> cir) {
+        //? if >=1.7 {
+        //velox$loaded.record(x, z, cir.getReturnValue());
+        //?}
         ChunkTrackerHolder.get(this.world).onChunkStatusAdded(x, z, ChunkStatus.FLAG_ALL);
     }
 

@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: per-facing buffers of eligible passes may merge quads (-Dvelox.greedyMeshing).
 package org.embeddedt.embeddium.impl.render.chunk.compile.buffers;
 
 import lombok.Getter;
@@ -25,6 +26,8 @@ public class BakedChunkModelBuilder implements ChunkModelBuilder {
         for (int facing = 0; facing < ModelQuadFacing.COUNT; facing++) {
             vertexBuffers[facing] = new ChunkMeshBufferBuilder(encoder, bytesPerPrimitive, primitiveType.getVerticesPerPrimitive(),
                     64 * 1024, pass.isSorted() && facing == ModelQuadFacing.UNASSIGNED.ordinal());
+            vertexBuffers[facing].veloxAllowGreedyMerging(facing != ModelQuadFacing.UNASSIGNED.ordinal()
+                    && org.taumc.velox.terrain.greedy.GreedyMeshing.appliesTo(pass));
         }
 
         this.encoder = encoder;

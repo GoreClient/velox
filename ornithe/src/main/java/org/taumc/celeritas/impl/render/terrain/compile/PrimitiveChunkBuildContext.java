@@ -1,6 +1,10 @@
+// Velox hybrid, 2026-12-20. Adapted from the Gore 1.8.9 Celeritas Gen 2 patch (LGPL-3.0).
 package org.taumc.celeritas.impl.render.terrain.compile;
 
-import com.mojang.blaze3d.vertex.BufferBuilder;
+//? if >=1.8 {
+//import com.mojang.blaze3d.vertex.BufferBuilder;
+//?} else
+import com.mojang.blaze3d.vertex.Tessellator;
 import net.minecraft.world.World;
 import org.embeddedt.embeddium.impl.common.util.MathUtil;
 import org.embeddedt.embeddium.impl.model.quad.properties.ModelQuadFacing;
@@ -23,7 +27,10 @@ public class PrimitiveChunkBuildContext extends ChunkBuildContext {
     public final World world;
     private final SpriteTransparencyTracker transparencyTracker;
 
-    public final BufferBuilder tesselator;
+    //? if >=1.8 {
+    //public final BufferBuilder tesselator;
+    //?} else
+    public final Tessellator tesselator;
 
     public PrimitiveChunkBuildContext(World world, RenderPassConfiguration renderPassConfiguration) {
         super(renderPassConfiguration);
@@ -31,9 +38,17 @@ public class PrimitiveChunkBuildContext extends ChunkBuildContext {
         this.transparencyTracker = CeleritasWorldRenderer.instance().getTransparencyTracker();
         //? if >=1.8 {
         //this.tesselator = new BufferBuilder(8192);
-        //?} else
-        this.tesselator = BufferBuilder.INSTANCE;
+        //?} else if >=1.7 {
+        /*this.tesselator = org.taumc.velox.ornithe.BlockThreads.enabled()
+                ? org.taumc.celeritas.mixin.core.TessellatorAccessor.velox$create(1 << 18) : Tessellator.INSTANCE;
+        *///?} else
+        this.tesselator = Tessellator.INSTANCE;
     }
+
+    //? if >=1.7 <1.8 {
+    /*// Velox: what one worker thread keeps to itself while it draws blocks.
+    public final org.taumc.velox.ornithe.BlockThreads.Local blocks = new org.taumc.velox.ornithe.BlockThreads.Local();
+    *///?}
 
     private final ChunkVertexEncoder.Vertex[] vertices = ChunkVertexEncoder.Vertex.uninitializedQuad();
 
@@ -50,6 +65,32 @@ public class PrimitiveChunkBuildContext extends ChunkBuildContext {
 
     private static final int[] NORMAL_WINDING = new int[] {0, 1, 2, 3};
     private static final int[] BACKFACE_WINDING = new int[] {3, 2, 1, 0};
+
+    //? if >=1.8 {
+    /*private java.nio.ByteBuffer rawVertexBuffer;
+    private IntBuffer rawVertexInts;
+
+    public void copyBlockVertices(ChunkBuildBuffers buffers, Material material) {
+        int count = tesselator.getVertexCount();
+        if (count == 0) return;
+        var bytes = tesselator.getBuffer();
+        // Match the normal slice for unexpected offsets. Rebuild the cached view if the buffer grows.
+        if (!BooleanFlags.REUSE || bytes.position() != 0) {
+            copyRawBuffer(bytes.asIntBuffer(), count, buffers, material);
+            return;
+        }
+        if (bytes != rawVertexBuffer || bytes.order() != rawVertexInts.order()) {
+            rawVertexInts = bytes.duplicate().clear().order(bytes.order()).asIntBuffer();
+            rawVertexBuffer = bytes;
+        }
+        rawVertexInts.limit(bytes.remaining() / Integer.BYTES);
+        copyRawBuffer(rawVertexInts, count, buffers, material);
+    }
+
+    private static final class BooleanFlags {
+        static final boolean REUSE = Boolean.getBoolean("wiped.performance.modelScratch");
+    }
+    *///?}
 
     public void copyRawBuffer(IntBuffer rawBuffer, int vertexCount, ChunkBuildBuffers buffers, Material material) {
         if (vertexCount == 0) {
@@ -115,7 +156,13 @@ public class PrimitiveChunkBuildContext extends ChunkBuildContext {
             int spriteY = MathUtil.mojfloor(vSum * 256.0f);
             int spriteId = (spriteY / 16) * 16 + spriteX / 16;
             Material correctMaterial = selectMaterial(material, tracker.getTransparencyLevel(spriteId));
-            //?} else
+            //?} else if >=1.8 {
+            /*Material correctMaterial = material;
+            *///?} else if >=1.7 {
+            /*Material correctMaterial = material == PrimitiveRenderPassConfigurationBuilder.CUTOUT_MIPPED_MATERIAL
+                    && org.taumc.velox.ornithe.SolidSprites.isSolid(uSum * 0.25f, vSum * 0.25f)
+                    ? PrimitiveRenderPassConfigurationBuilder.SOLID_MATERIAL : material;
+            *///?} else
             //Material correctMaterial = material;
             buffers.get(correctMaterial).getVertexBuffer(facing).push(celeritasVertices, correctMaterial);
         }

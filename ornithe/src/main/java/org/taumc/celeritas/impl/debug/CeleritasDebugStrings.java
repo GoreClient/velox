@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: adds the -Dvelox.noGlGet and -Dvelox.allocMeter lines when those switches are used; round 3 adds the mirror's counts to the noGlGet line and lines from optional features (VeloxDebugLines).
 package org.taumc.celeritas.impl.debug;
 
 import it.unimi.dsi.fastutil.Pair;
@@ -5,6 +6,9 @@ import org.embeddedt.embeddium.impl.common.util.MathUtil;
 import org.embeddedt.embeddium.impl.common.util.NativeBuffer;
 import org.taumc.celeritas.impl.Celeritas;
 import org.taumc.celeritas.impl.render.terrain.CeleritasWorldRenderer;
+import org.taumc.velox.VeloxDebugLines;
+import org.taumc.velox.ornithe.VeloxFrameStats;
+import org.taumc.velox.ornithe.VeloxGlReadback;
 
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
@@ -17,7 +21,24 @@ public class CeleritasDebugStrings {
         stringsToRender.add(Pair.of(getNativeMemoryString(), -1));
         stringsToRender.add(Pair.of("", -1));
 
-        stringsToRender.add(Pair.of("%s Renderer (%s)".formatted("Celeritas", Celeritas.VERSION), 0xFF55FF55));
+        stringsToRender.add(Pair.of("%s Renderer (%s)".formatted("Velox", Celeritas.VERSION), 0xFF55FF55));
+
+        // Velox: checks and mismatches of -Dvelox.noGlGet (no line when it is off)
+        String readbackLine = VeloxGlReadback.debugLine();
+
+        if (readbackLine != null) {
+            stringsToRender.add(Pair.of(readbackLine, -1));
+        }
+
+        // Velox: render-thread bytes per frame with -Dvelox.allocMeter (no line when it is off)
+        String allocLine = VeloxFrameStats.debugLine();
+
+        if (allocLine != null) {
+            stringsToRender.add(Pair.of(allocLine, -1));
+        }
+
+        // Velox round 3: lines from optional features that are switched on (none by default)
+        VeloxDebugLines.forEach(line -> stringsToRender.add(Pair.of(line, -1)));
         stringsToRender.add(Pair.of("", -1));
 
         var renderer = CeleritasWorldRenderer.instanceNullable();

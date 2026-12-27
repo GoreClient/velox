@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: greedy merging of unit faces (-Dvelox.greedyMeshing).
 package org.embeddedt.embeddium.impl.render.chunk.vertex.builder;
 
 import org.embeddedt.embeddium.impl.render.chunk.terrain.material.Material;
@@ -21,6 +22,19 @@ public class ChunkMeshBufferBuilder {
     private int capacity;
     private int sectionIndex;
 
+    // Velox: greedy merging. Eligible is fixed by the pass; the merger is made on the first section after the render
+    // thread has turned merging on (see GreedyMeshing).
+    private boolean veloxGreedyEligible;
+    private org.taumc.velox.terrain.greedy.GreedyQuadMerger veloxMerger;
+    private final org.taumc.velox.terrain.greedy.GreedyQuadMerger.QuadSink veloxSink = this::writePrimitive;
+    private static final org.taumc.velox.terrain.greedy.GreedyQuadMerger.TilePatcher VELOX_PATCHER =
+            org.taumc.velox.terrain.greedy.GreedyTiling::patchVanillaLike;
+
+    /** Velox: lets quads written to this buffer be merged (VANILLA_LIKE, unsorted passes only). */
+    public void veloxAllowGreedyMerging(boolean eligible) {
+        this.veloxGreedyEligible = eligible;
+    }
+
     public ChunkMeshBufferBuilder(ChunkVertexEncoder encoder, int bytesPerPrimitive, int verticesPerPrimitive, int initialCapacity, boolean collectSortState) {
         this.encoder = encoder;
         this.bytesPerPrimitive = bytesPerPrimitive;
@@ -39,6 +53,15 @@ public class ChunkMeshBufferBuilder {
             throw new IllegalArgumentException("Expected one primitive of " + this.verticesPerPrimitive + " vertices, got " + vertices.length);
         }
 
+        if (this.veloxMerger != null && this.veloxMerger.offer(vertices, material)) {
+            return;
+        }
+
+        this.writePrimitive(vertices, material);
+    }
+
+    /** Velox: writes one primitive, returning its address. */
+    private long writePrimitive(ChunkVertexEncoder.Vertex[] vertices, Material material) {
         var primitiveStart = this.byteSize();
 
         if (primitiveStart + this.bytesPerPrimitive >= this.capacity) {
@@ -56,6 +79,15 @@ public class ChunkMeshBufferBuilder {
         this.encoder.writePrimitive(ptr, material, vertices, this.sectionIndex);
 
         this.count += vertices.length;
+
+        return ptr;
+    }
+
+    /** Velox: writes the merged quads before anything reads the buffer. */
+    private void veloxFlush() {
+        if (this.veloxMerger != null && this.veloxMerger.hasPending()) {
+            this.veloxMerger.flush(this.veloxSink, VELOX_PATCHER);
+        }
     }
 
     private void grow(int bytesNeeded) {
@@ -69,6 +101,12 @@ public class ChunkMeshBufferBuilder {
     }
 
     public void start(int sectionIndex) {
+        if (this.veloxMerger != null) {
+            this.veloxMerger.clear();
+        } else if (this.veloxGreedyEligible && org.taumc.velox.terrain.greedy.GreedyMeshing.isEnabled()) {
+            this.veloxMerger = new org.taumc.velox.terrain.greedy.GreedyQuadMerger();
+        }
+
         this.count = 0;
         this.sectionIndex = sectionIndex;
         if(this.analyzer != null) {
@@ -99,10 +137,13 @@ public class ChunkMeshBufferBuilder {
     }
 
     public boolean isEmpty() {
+        this.veloxFlush();
         return this.count == 0;
     }
 
     public ByteBuffer slice() {
+        this.veloxFlush();
+
         if (this.isEmpty()) {
             throw new IllegalStateException("No vertex data in buffer");
         }
@@ -111,6 +152,7 @@ public class ChunkMeshBufferBuilder {
     }
 
     public int count() {
+        this.veloxFlush();
         return this.count;
     }
 

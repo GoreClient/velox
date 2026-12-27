@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-24: time budget for builds on the render thread.
 package org.embeddedt.embeddium.impl.render.chunk.compile.executor;
 
 import org.embeddedt.embeddium.impl.render.chunk.compile.ChunkBuildContext;
@@ -173,6 +174,10 @@ public class ChunkBuilder {
      * fed at high frame rates while preserving the freshest camera ordering}
      */
     private int getSchedulingFloor() {
+        if (this.threads.isEmpty() && RenderThreadBudget.ENABLED) {
+            // Velox: tick() stops on time, so the queue can hold more than one frame's work.
+            return RenderThreadBudget.QUEUE_DEPTH;
+        }
         return Math.max(1, this.threads.size()) * TASK_QUEUE_LIMIT_PER_WORKER;
     }
 
@@ -267,6 +272,10 @@ public class ChunkBuilder {
      */
     public int getSortSchedulingBudget() {
         long budget = (long) Math.ceil(this.getSchedulingBudget() * this.sortsPerMesh);
+        if (this.threads.isEmpty() && RenderThreadBudget.ENABLED) {
+            // Velox: unfinished jobs stay queued, so the minimum must not pile sorts up without a limit.
+            return RenderThreadBudget.sorts(budget, MIN_SORT_BUDGET, this.queue.size());
+        }
         return (int) Math.max(MIN_SORT_BUDGET, Math.min(Integer.MAX_VALUE, budget));
     }
 
@@ -374,10 +383,18 @@ public class ChunkBuilder {
             return;
         }
 
-        while (!this.queue.isEmpty()) {
+        if (this.queue.isEmpty()) {
+            return;
+        }
+
+        // Velox: always one job, then more only while this frame's share of time lasts. The rest waits in the queue.
+        long start = System.nanoTime();
+        long limit = RenderThreadBudget.ENABLED ? RenderThreadBudget.nanos(this.frameTimeEma) : Long.MAX_VALUE;
+
+        do {
             var job = Objects.requireNonNull(this.queue.pollJob());
             executeJobWithLocalContext(job);
-        }
+        } while (!this.queue.isEmpty() && System.nanoTime() - start < limit);
     }
 
     public boolean isBuildQueueEmpty() {

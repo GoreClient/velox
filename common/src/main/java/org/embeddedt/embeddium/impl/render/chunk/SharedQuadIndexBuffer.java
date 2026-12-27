@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: a 16-bit variant for -Dvelox.u16Indices (acquireShort).
 package org.embeddedt.embeddium.impl.render.chunk;
 
 import it.unimi.dsi.fastutil.objects.Reference2ReferenceMap;
@@ -10,6 +11,12 @@ import org.embeddedt.embeddium.impl.gl.buffer.GlMutableBuffer;
 import org.embeddedt.embeddium.impl.gl.device.CommandList;
 import org.embeddedt.embeddium.impl.gl.util.EnumBitField;
 import org.embeddedt.embeddium.impl.render.chunk.compile.sorting.ChunkPrimitiveType;
+import org.taumc.velox.terrain.index.ShortIndices;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+import static org.taumc.celeritas.lwjgl.LWJGLServiceProvider.LWJGL;
 
 /**
  * An index buffer of sequential quads, shared by everything that draws with the same primitive type. Users hold a
@@ -23,15 +30,24 @@ public final class SharedQuadIndexBuffer {
 
     private static final Reference2ReferenceMap<ChunkPrimitiveType, SharedQuadIndexBuffer> BUFFERS = new Reference2ReferenceOpenHashMap<>();
 
+    // Velox: the 16-bit buffers (-Dvelox.u16Indices), at most ShortIndices.maxPrimitives primitives each
+    private static final Reference2ReferenceMap<ChunkPrimitiveType, SharedQuadIndexBuffer> SHORT_BUFFERS = new Reference2ReferenceOpenHashMap<>();
+
     private final GlMutableBuffer buffer;
     private final ChunkPrimitiveType primitiveType;
     private final ReferenceArrayList<Handle> handles = new ReferenceArrayList<>();
+    private final boolean shortIndices;
 
     private int maxPrimitives;
 
-    private SharedQuadIndexBuffer(CommandList commandList, ChunkPrimitiveType primitiveType) {
+    private SharedQuadIndexBuffer(CommandList commandList, ChunkPrimitiveType primitiveType, boolean shortIndices) {
         this.buffer = commandList.createMutableBuffer();
         this.primitiveType = primitiveType;
+        this.shortIndices = shortIndices;
+    }
+
+    private Reference2ReferenceMap<ChunkPrimitiveType, SharedQuadIndexBuffer> registry() {
+        return this.shortIndices ? SHORT_BUFFERS : BUFFERS;
     }
 
     /**
@@ -39,11 +55,24 @@ public final class SharedQuadIndexBuffer {
      * {@linkplain Handle#release release} it when it no longer draws with the buffer.
      */
     public static Handle acquire(CommandList commandList, ChunkPrimitiveType primitiveType) {
-        SharedQuadIndexBuffer shared = BUFFERS.get(primitiveType);
+        return acquire(commandList, primitiveType, false);
+    }
+
+    /**
+     * Velox: {@return a new handle to the 16-bit shared buffer for the given primitive type} It holds at most
+     * {@link ShortIndices#maxPrimitives} primitives; draw from it with {@code GL_UNSIGNED_SHORT}.
+     */
+    public static Handle acquireShort(CommandList commandList, ChunkPrimitiveType primitiveType) {
+        return acquire(commandList, primitiveType, true);
+    }
+
+    private static Handle acquire(CommandList commandList, ChunkPrimitiveType primitiveType, boolean shortIndices) {
+        var registry = shortIndices ? SHORT_BUFFERS : BUFFERS;
+        SharedQuadIndexBuffer shared = registry.get(primitiveType);
 
         if (shared == null) {
-            shared = new SharedQuadIndexBuffer(commandList, primitiveType);
-            BUFFERS.put(primitiveType, shared);
+            shared = new SharedQuadIndexBuffer(commandList, primitiveType, shortIndices);
+            registry.put(primitiveType, shared);
         }
 
         Handle handle = shared.new Handle();
@@ -54,8 +83,13 @@ public final class SharedQuadIndexBuffer {
 
     private void ensureCapacity(CommandList commandList, int primitiveCount) {
         if (primitiveCount > this.maxPrimitives) {
-            this.resize(commandList, Math.max(this.maxPrimitives * 2, primitiveCount + HEADROOM_PRIMITIVES));
+            this.resize(commandList, this.limit(Math.max(this.maxPrimitives * 2, primitiveCount + HEADROOM_PRIMITIVES)));
         }
+    }
+
+    // Velox: a 16-bit buffer never grows past what 16-bit indices can address
+    private int limit(int primitiveCount) {
+        return this.shortIndices ? Math.min(primitiveCount, ShortIndices.maxPrimitives(this.primitiveType)) : primitiveCount;
     }
 
     private void release(CommandList commandList, Handle handle) {
@@ -63,7 +97,7 @@ public final class SharedQuadIndexBuffer {
 
         if (this.handles.isEmpty()) {
             commandList.deleteBuffer(this.buffer);
-            BUFFERS.remove(this.primitiveType);
+            this.registry().remove(this.primitiveType);
             return;
         }
 
@@ -73,7 +107,7 @@ public final class SharedQuadIndexBuffer {
             required = Math.max(required, remaining.requiredPrimitives);
         }
 
-        int target = required + HEADROOM_PRIMITIVES;
+        int target = this.limit(required + HEADROOM_PRIMITIVES);
 
         // Only shrink when it frees a good amount, so users near the boundary don't reallocate over and over
         if (this.maxPrimitives > target * 2) {
@@ -82,12 +116,29 @@ public final class SharedQuadIndexBuffer {
     }
 
     private void resize(CommandList commandList, int primitiveCount) {
-        var bufferSize = this.primitiveType.getIndexBufferSize(primitiveCount);
+        var bufferSize = this.shortIndices
+                ? primitiveCount * this.primitiveType.getIndexBufferElementsPerPrimitive() * 2
+                : this.primitiveType.getIndexBufferSize(primitiveCount);
 
         commandList.allocateStorage(this.buffer, bufferSize, GlBufferUsage.STATIC_DRAW);
 
         var mapped = commandList.mapBuffer(this.buffer, 0, bufferSize, EnumBitField.of(GlBufferMapFlags.INVALIDATE_BUFFER, GlBufferMapFlags.WRITE, GlBufferMapFlags.UNSYNCHRONIZED));
-        this.primitiveType.generateSimpleIndexBuffer(mapped.getMemoryBuffer(), primitiveCount);
+
+        if (this.shortIndices) {
+            // Velox: the same pattern as the 32-bit buffer, narrowed
+            ByteBuffer wide = LWJGL.memAlloc(this.primitiveType.getIndexBufferSize(primitiveCount));
+
+            try {
+                this.primitiveType.generateSimpleIndexBuffer(wide, primitiveCount);
+                ShortIndices.narrow(wide.order(ByteOrder.nativeOrder()).asIntBuffer(),
+                        mapped.getMemoryBuffer().order(ByteOrder.nativeOrder()).asShortBuffer(),
+                        primitiveCount * this.primitiveType.getIndexBufferElementsPerPrimitive());
+            } finally {
+                LWJGL.memFree(wide);
+            }
+        } else {
+            this.primitiveType.generateSimpleIndexBuffer(mapped.getMemoryBuffer(), primitiveCount);
+        }
 
         commandList.unmap(mapped);
 
@@ -112,6 +163,11 @@ public final class SharedQuadIndexBuffer {
             this.checkNotReleased();
 
             int primitiveCount = elementCount / SharedQuadIndexBuffer.this.primitiveType.getIndexBufferElementsPerPrimitive();
+
+            if (SharedQuadIndexBuffer.this.shortIndices && primitiveCount > ShortIndices.maxPrimitives(SharedQuadIndexBuffer.this.primitiveType)) {
+                throw new IllegalStateException("16-bit index buffer can't hold " + primitiveCount + " primitives");
+            }
+
             this.requiredPrimitives = Math.max(this.requiredPrimitives, primitiveCount);
 
             SharedQuadIndexBuffer.this.ensureCapacity(commandList, primitiveCount);

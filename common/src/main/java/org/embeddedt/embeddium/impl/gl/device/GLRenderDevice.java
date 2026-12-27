@@ -1,3 +1,7 @@
+// Velox hybrid, 2026-12-20. Adapted from the Gore 1.8.9 Celeritas Gen 2 patch (LGPL-3.0).
+// Modified by Velox (a fork of Celeritas), 2026-12-16: indirect draws can start at a byte offset in the command buffer;
+// a vertex array can stay bound between consecutive draws.
+// Modified by Velox (a fork of Celeritas), 2026-12-17: inspects the driver once (profile, tier, warnings).
 package org.embeddedt.embeddium.impl.gl.device;
 
 import org.embeddedt.embeddium.impl.gl.array.GlVertexArray;
@@ -10,6 +14,7 @@ import org.embeddedt.embeddium.impl.gl.util.EnumBitField;
 import org.jetbrains.annotations.Nullable;
 import org.taumc.celeritas.lwjgl.GL32;
 import org.taumc.celeritas.lwjgl.GLExtension;
+import org.taumc.velox.platform.VeloxPlatform;
 
 import java.nio.ByteBuffer;
 
@@ -21,9 +26,20 @@ public class GLRenderDevice implements RenderDevice {
     private final DrawCommandList drawCommandList = new ImmediateDrawCommandList();
 
     private final DeviceFunctions functions = new DeviceFunctions(this);
+    private final GlDriverInfo driverInfo = GlDriverInfo.query();
+
+    {
+        // Velox: log the driver profile, tier and known-driver warnings once per game.
+        VeloxPlatform.inspect(this.driverInfo);
+    }
 
     private boolean isActive;
     private GlTessellation activeTessellation;
+
+    // Velox: see CommandList.setKeepVertexArrayBound.
+    private boolean keepVertexArrayBound;
+    private boolean changedIndirectBinding;
+    private int previousIndirectBinding;
 
     @Override
     public CommandList createCommandList() {
@@ -38,9 +54,9 @@ public class GLRenderDevice implements RenderDevice {
             return;
         }
 
-        unbindArrayBuffer();
-
         this.stateTracker.clear();
+        LWJGL.glBindBuffer(GlBufferTarget.ARRAY_BUFFER.getTargetParameter(), 0);
+        this.stateTracker.makeBufferActive(GlBufferTarget.ARRAY_BUFFER, null);
         this.isActive = true;
     }
 
@@ -50,19 +66,30 @@ public class GLRenderDevice implements RenderDevice {
             return;
         }
 
-        unbindArrayBuffer();
+        // Velox: never hand a bound terrain vertex array back to unmanaged code, even if a caller forgot to clear it.
+        if (this.keepVertexArrayBound) {
+            this.commandList.setKeepVertexArrayBound(false);
+        }
 
+        if (this.stateTracker.needsArrayUnbind()) {
+            LWJGL.glBindBuffer(GlBufferTarget.ARRAY_BUFFER.getTargetParameter(), 0);
+        }
+        if (this.changedIndirectBinding) {
+            LWJGL.glBindBuffer(GlBufferTarget.DRAW_INDIRECT_BUFFER.getTargetParameter(), this.previousIndirectBinding);
+            this.changedIndirectBinding = false;
+        }
         this.stateTracker.clear();
         this.isActive = false;
-    }
-
-    private static void unbindArrayBuffer() {
-        LWJGL.glBindBuffer(GlBufferTarget.ARRAY_BUFFER.getTargetParameter(), 0);
     }
 
     @Override
     public DeviceFunctions getDeviceFunctions() {
         return this.functions;
+    }
+
+    @Override
+    public GlDriverInfo getDriverInfo() {
+        return this.driverInfo;
     }
 
     private void checkDeviceActive() {
@@ -108,6 +135,11 @@ public class GLRenderDevice implements RenderDevice {
 
         @Override
         public void bindBuffer(GlBufferTarget target, @Nullable GlBuffer buffer) {
+            // Velox binds the indirect command buffer before executing its variable-offset draw.
+            if (target == GlBufferTarget.DRAW_INDIRECT_BUFFER && !GLRenderDevice.this.changedIndirectBinding) {
+                GLRenderDevice.this.previousIndirectBinding = LWJGL.glGetInteger(target.getBindingParameter());
+                GLRenderDevice.this.changedIndirectBinding = true;
+            }
             if (this.stateTracker.makeBufferActive(target, buffer)) {
                 LWJGL.glBindBuffer(target.getTargetParameter(), buffer != null ? buffer.handle() : 0);
             }
@@ -157,6 +189,20 @@ public class GLRenderDevice implements RenderDevice {
             GLRenderDevice.this.activeTessellation.bind(GLRenderDevice.this.commandList);
 
             return GLRenderDevice.this.drawCommandList;
+        }
+
+        @Override
+        public void setKeepVertexArrayBound(boolean keep) {
+            if (GLRenderDevice.this.keepVertexArrayBound == keep) {
+                return;
+            }
+
+            GLRenderDevice.this.keepVertexArrayBound = keep;
+
+            if (!keep) {
+                GLRenderDevice.this.drawCommandList.flush();
+                this.unbindVertexArray();
+            }
         }
 
         @Override
@@ -273,13 +319,18 @@ public class GLRenderDevice implements RenderDevice {
         }
 
         @Override
-        public void multiDrawElementsIndirect(GlBuffer indirectBuffer, int count, GlPrimitiveType primitiveType, GlIndexType indexType) {
-            LWJGL.glMultiDrawElementsIndirect(primitiveType.getId(), indexType.getFormatId(), 0, count, 0);
+        public void multiDrawElementsIndirect(GlBuffer indirectBuffer, long offset, int count, GlPrimitiveType primitiveType, GlIndexType indexType) {
+            GLRenderDevice.this.functions.multiDrawIndirectFunctions()
+                    .multiDrawElementsIndirect(primitiveType.getId(), indexType.getFormatId(), offset, count, 0);
         }
 
         @Override
         public void endTessellating() {
-            GLRenderDevice.this.activeTessellation.unbind(GLRenderDevice.this.commandList);
+            // Velox: the next draw binds its own vertex array, so unbinding here would only be undone.
+            if (!GLRenderDevice.this.keepVertexArrayBound) {
+                GLRenderDevice.this.activeTessellation.unbind(GLRenderDevice.this.commandList);
+            }
+
             GLRenderDevice.this.activeTessellation = null;
         }
 

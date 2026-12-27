@@ -1,0 +1,46 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "plugin": "org.taumc.velox.ornithe.mixin.VeloxMixinPlugin",
+  "package": "org.taumc.velox.ornithe.mixin",
+  "compatibilityLevel": "JAVA_8",
+  "client": [
+  ],
+  "veloxMixins": [
+    "glmirror.GlStateManagerMirrorMixin",
+    "glmirror.GameRendererMirrorMixin",
+    "glmirror.WorldRendererMirrorMixin",
+    "glmirror.ParticleManagerMirrorMixin",
+    "textcache.EntityTextSlotsMixin",
+    "textcache.ChatMessageTextSlotsMixin",
+    "textcache.PlayerInfoTextSlotsMixin",
+    "textcache.EntityRendererTextMixin",
+    "textcache.LivingEntityRendererTextMixin",
+    "textcache.PlayerRendererTextMixin",
+    "textcache.ChatGuiTextMixin",
+    "textcache.PlayerTabOverlayTextMixin",
+    "textcache.GameGuiSidebarMixin",
+    "textcache.ClientPlayNetworkHandlerTextMixin",
+    "tickfixes.WorldTickingChunksMixin",
+    "tickfixes.ItemModelShaperBoxMixin",
+    "capes.CapeLayerDistanceMixin",
+    "poselod.EntityPoseSlotsMixin",
+    "poselod.LivingEntityRendererPoseMixin",
+    "poselod.ArmorLayerPoseMixin",
+    "retainedhud.GameGuiStatusBarsMixin",
+    "gpuparticles.ParticleManagerInstancingMixin",
+    "gpuparticles.ParticleInstanceMixin",
+    "asyncchunks.ClientPlayNetworkHandlerChunkMixin",
+    "asyncchunks.WorldChunkInvoker",
+    "coalescedlight.WorldLightQueueMixin",
+    "coalescedlight.LightDrainMixin",
+    "coalescedlight.ClientWorldLightDrainMixin",
+    "parallelentities.EntityRecordMixin",
+    "parallelentities.WorldRendererRecordsMixin",
+    "parallelentities.EntityRenderDispatcherRecordsMixin",
+    "viewportpool.FrustumCullerViewportPoolMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

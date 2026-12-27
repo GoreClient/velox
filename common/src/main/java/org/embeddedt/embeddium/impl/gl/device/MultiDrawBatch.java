@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: commands can carry the section they draw, for GPU culling; 16-bit index flag.
 package org.embeddedt.embeddium.impl.gl.device;
 
 import org.embeddedt.embeddium.impl.gl.tessellation.GlPrimitiveType;
@@ -18,6 +19,15 @@ public abstract class MultiDrawBatch {
 
     protected int maxElementCount;
 
+    /**
+     * Velox: the local section index of the commands being appended, for GPU-driven culling
+     * ({@code -Dvelox.gpuCulling}). Only {@link IndirectMultiDrawBatch} with culling data keeps it.
+     */
+    protected int veloxSection;
+
+    /** Velox: draw with 16-bit indices ({@code -Dvelox.u16Indices}); set by the assembler when every command fits. */
+    private boolean veloxShortIndices;
+
     protected MultiDrawBatch(int capacity) {
         // Always allow room for one extra command, to allow branchless tricks
         this.capacity = capacity + 1;
@@ -36,7 +46,27 @@ public abstract class MultiDrawBatch {
         this.maxElementCount = 0;
     }
 
-    public abstract void delete();
+    public abstract void delete(CommandList commandList);
+
+    /** Velox: the commands appended from here on draw the section at this local section index. */
+    public final void veloxBeginSection(int localSectionIndex) {
+        this.veloxSection = localSectionIndex;
+    }
+
+    /** Velox: draws this batch with {@code GL_UNSIGNED_SHORT} indices (the 16-bit shared index buffer). */
+    public final void veloxSetShortIndices(boolean shortIndices) {
+        this.veloxShortIndices = shortIndices;
+    }
+
+    public final boolean veloxShortIndices() {
+        return this.veloxShortIndices;
+    }
+
+    /** Velox: the index type this batch is drawn with. */
+    protected final org.embeddedt.embeddium.impl.gl.tessellation.GlIndexType veloxIndexType() {
+        return this.veloxShortIndices ? org.embeddedt.embeddium.impl.gl.tessellation.GlIndexType.UNSIGNED_SHORT
+                : org.embeddedt.embeddium.impl.gl.tessellation.GlIndexType.UNSIGNED_INT;
+    }
 
     public final boolean isEmpty() {
         return this.size <= 0;

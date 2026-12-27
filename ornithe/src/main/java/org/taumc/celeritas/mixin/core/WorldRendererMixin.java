@@ -1,3 +1,4 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: 1.8.9 entity pass reuses its block position and reads the camera once per frame.
 package org.taumc.celeritas.mixin.core;
 
 import com.llamalad7.mixinextras.sugar.Local;
@@ -38,7 +39,7 @@ public abstract class WorldRendererMixin implements RenderGlobalExtension {
 
     //? if <1.8 {
     @Shadow
-    private int chunkGridSizeX, chunkGridSizeY, chunkGridSizeZ;
+    private int chunkCountX, chunkCountY, chunkCountZ;
     //?}
 
     //? if >=1.8 {
@@ -83,11 +84,11 @@ public abstract class WorldRendererMixin implements RenderGlobalExtension {
 
 
     //? if <1.8 {
-    @Inject(method = { "reload", "m_6748042" }, at = @At(opcode = Opcodes.PUTFIELD, value = "FIELD", target = "Lnet/minecraft/client/render/world/WorldRenderer;chunkGridSizeZ:I", shift = At.Shift.AFTER))
+    @Inject(method = "reload", at = @At(opcode = Opcodes.PUTFIELD, value = "FIELD", target = "Lnet/minecraft/client/render/world/WorldRenderer;chunkCountZ:I", shift = At.Shift.AFTER))
     private void nullifyBuiltChunkStorage(CallbackInfo ci) {
-        this.chunkGridSizeX = 0;
-        this.chunkGridSizeY = 0;
-        this.chunkGridSizeZ = 0;
+        this.chunkCountX = 0;
+        this.chunkCountY = 0;
+        this.chunkCountZ = 0;
     }
     //?}
 
@@ -97,12 +98,15 @@ public abstract class WorldRendererMixin implements RenderGlobalExtension {
      */
     @Overwrite
     //? if <1.8 {
-    public int render(LivingEntity viewEntity, int layer, double ticks) {
+    public int setupRender(LivingEntity viewEntity, int layer, double ticks) {
     //?} else
     //public int render(BlockLayer layer, double ticks, int anaglyphRenderPass, Entity viewEntity) {
         @SuppressWarnings("unused")
         // Allow FalseTweaks mixin to replace constant
         double magicSortingConstantValue = 1.0D;
+        //? if >=1.8 {
+        //if (!this.renderer.hasVisibleLayer(layer)) return 1;
+        //?}
         RenderDevice.enterManagedCode();
 
         Lighting.turnOff();
@@ -146,7 +150,10 @@ public abstract class WorldRendererMixin implements RenderGlobalExtension {
         updateFrustums(culler, (float)tickDelta);
     }
     *///?}
-    public void updateFrustums(Culler camera, float tick) {
+    //? if >=1.8 {
+    /*public void updateFrustums(Culler camera, float tick) {
+    *///?} else
+    public void cullChunks(Culler camera, float tick) {
         RenderDevice.enterManagedCode();
 
         try {
@@ -194,25 +201,44 @@ public abstract class WorldRendererMixin implements RenderGlobalExtension {
     }
     *///?}
 
-    @Inject(method = "renderEntities", at = @At(value = "FIELD", target = "Lnet/minecraft/client/render/world/WorldRenderer;globalBlockEntities:"
+    @Inject(method = "renderEntities", at = @At(value = "FIELD", target = "Lnet/minecraft/client/render/world/WorldRenderer;"
             //? if >=1.8 {
-            //+ "Ljava/util/Set;"
+            //+ "globalBlockEntities:Ljava/util/Set;"
             //?} else
-            + "Ljava/util/List;"
+            + "blockEntitiesToBeRendered:Ljava/util/List;"
             , ordinal = 0))
     public void sodium$renderTileEntities(CallbackInfo ci, @Local(ordinal = 0, argsOnly = true) float partialTicks) {
         this.renderer.renderBlockEntities(partialTicks);
+        org.taumc.velox.ornithe.HiddenThings.frame();
     }
+
+    //? if <1.8 {
+    @org.spongepowered.asm.mixin.injection.Redirect(method = "renderEntities", at = @At(value = "INVOKE", ordinal = 1,
+            target = "Lnet/minecraft/entity/Entity;isWithinViewDistanceOf(DDD)Z"), require = 1, allow = 1)
+    private boolean velox$skipHidden(Entity entity, double x, double y, double z) {
+        return entity.isWithinViewDistanceOf(x, y, z) && !org.taumc.velox.ornithe.HiddenThings.entity(entity);
+    }
+    //?}
 
     //? if >=1.8 {
     /*private final EntityGatherer celeritas$entityGatherer = new EntityGatherer();
+
+    // Velox: one mutable position for the whole session instead of a new one every frame
+    @Unique
+    private final BlockPos.Mutable velox$entityBlockPos = new BlockPos.Mutable();
 
     @Inject(method = "renderEntities", at = @At(value = "INVOKE_STRING", target = "Lnet/minecraft/util/profiler/Profiler;swap(Ljava/lang/String;)V", args = "ldc=entities"))
     private void celeritas$renderEntities(Entity camera, Culler culler, float tickDelta, CallbackInfo ci, @Local(ordinal = 0) double d, @Local(ordinal = 1) double e, @Local(ordinal = 2) double g) {
         celeritas$entityGatherer.clear();
         var entityList = celeritas$entityGatherer.getLoadedEntityList(this.world);
 
-        BlockPos.Mutable entityBlockPos = new BlockPos.Mutable();
+        BlockPos.Mutable entityBlockPos = this.velox$entityBlockPos;
+
+        // Velox: the camera entity, whether it sleeps and the perspective can't change while entities are drawn, so
+        // they are read once here instead of once per entity
+        Entity cameraEntity = this.minecraft.getCamera();
+        boolean isSelfSleeping = cameraEntity instanceof LivingEntity ? ((LivingEntity)cameraEntity).isSleeping() : false;
+        boolean hideCameraEntity = this.minecraft.options.perspective == 0 && !isSelfSleeping;
 
         for (Entity entity : entityList) {
             if (!this.entityRenderDispatcher.shouldRender(entity, culler, d, e, g) && entity.rider != this.minecraft.player) {
@@ -222,8 +248,11 @@ public abstract class WorldRendererMixin implements RenderGlobalExtension {
                 continue;
             }
 
-            boolean isSelfSleeping = this.minecraft.getCamera() instanceof LivingEntity ? ((LivingEntity)this.minecraft.getCamera()).isSleeping() : false;
-            if (entity == this.minecraft.getCamera() && this.minecraft.options.perspective == 0 && !isSelfSleeping) {
+            if (entity == cameraEntity && hideCameraEntity) {
+                continue;
+            }
+
+            if (org.taumc.velox.ornithe.HiddenThings.entity(entity)) {
                 continue;
             }
 

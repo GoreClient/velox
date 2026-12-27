@@ -1,3 +1,5 @@
+// Modified by Velox (a fork of Celeritas), 2026-12-17: appends Velox platform lines to the F3 strings; optional terrain timings; camera-only dirty marking for two-rate visibility; mesh cache invalidation on reload.
+// Modified by Velox (a fork of Celeritas), 2026-12-24: tells the Vulkan engine when the opaque terrain is complete (-Dgore.vulkan=true).
 package org.embeddedt.embeddium.impl.render.terrain;
 
 import lombok.Getter;
@@ -18,6 +20,8 @@ import org.embeddedt.embeddium.impl.render.viewport.Viewport;
 import org.embeddedt.embeddium.impl.util.*;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.taumc.velox.platform.PlatformDebugLines;
+import org.taumc.velox.timing.VeloxTimings;
 
 import java.util.*;
 import java.util.function.Consumer;
@@ -113,6 +117,8 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
                              @Deprecated(forRemoval = true) int frame,
                              boolean spectator,
                              boolean updateChunksImmediately) {
+        VeloxTimings.terrainFrameBoundary();
+        int veloxSpan = VeloxTimings.begin(VeloxTimings.TERRAIN_SETUP);
         NativeBuffer.reclaim(false);
 
         // When a shadow pass preceded this one, it joined the previous frame's searches, applied the chunk events
@@ -120,7 +126,7 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
         // be applied while no search is in flight.
         if (!this.renderSectionManager.didShadowPassRunThisFrame()) {
             this.renderSectionManager.finishAllGraphUpdates();
-            this.processChunkEvents();
+            this.processChunkEvents(viewport);
         }
 
         this.renderSectionManager.runAsyncTasks();
@@ -146,6 +152,7 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
         }
 
         this.renderSectionManager.tickVisibleRenders();
+        VeloxTimings.end(veloxSpan);
     }
 
     /**
@@ -167,7 +174,7 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
 
         this.renderSectionManager.finishAllGraphUpdates();
 
-        this.processChunkEvents();
+        this.processChunkEvents(playerViewport);
 
         this.prepareFrame(shadowViewport, cameraState, false);
 
@@ -183,7 +190,9 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
         boolean dirty = this.lastCameraState == null || !this.lastCameraState.equals(cameraState);
 
         if (dirty) {
-            this.renderSectionManager.markGraphDirty();
+            // Velox: a camera change alone (markCameraDirty is markGraphDirty without telling two-rate visibility
+            // that the graph changed)
+            this.renderSectionManager.markCameraDirty();
             this.lastCameraState = cameraState;
         }
 
@@ -194,8 +203,11 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
         this.renderSectionManager.updateChunks(updateChunksImmediately);
     }
 
-    private void processChunkEvents() {
+    private CameraTransform lastDrawCamera;
+
+    private void processChunkEvents(Viewport viewport) {
         var tracker = ChunkTrackerHolder.get(this.world);
+        tracker.stopWaiting(viewport.getChunkCoord().x(), viewport.getChunkCoord().z(), System.nanoTime());
         tracker.forEachEvent(this.renderSectionManager::onChunkAdded, this.renderSectionManager::onChunkRemoved);
     }
 
@@ -215,14 +227,28 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
 
         if (passes != null && !passes.isEmpty()) {
             var occlusionCamera = this.getLastViewport().getTransform();
-            var realCamera = new CameraTransform(x, y, z);
+            // All terrain layers normally share one immutable transform.
+            CameraTransform realCamera = lastDrawCamera;
+            if (realCamera == null || realCamera.x != x || realCamera.y != y || realCamera.z != z) {
+                lastDrawCamera = realCamera = new CameraTransform(x, y, z);
+            }
             for (var pass : passes) {
+                int veloxSpan = VeloxTimings.begin(pass, pass.name());
                 this.renderSectionManager.renderLayer(matrices, pass, occlusionCamera, realCamera);
+                VeloxTimings.end(veloxSpan);
+            }
+
+            // Velox: both versions draw every opaque pass in one layer
+            if (org.taumc.velox.vulkan.VkMode.ACTIVE && passes.stream().noneMatch(TerrainRenderPass::isReverseOrder)) {
+                org.taumc.velox.vulkan.VkTerrain.opaqueDone();
             }
         }
     }
 
     public void reload() {
+        // Velox: meshes cached before a reload (resource packs, video settings) may be stale
+        org.taumc.velox.terrain.meshcache.SessionMeshCache.onRendererReload();
+
         if (this.world == null) {
             return;
         }
@@ -259,7 +285,16 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
         MinecraftBuiltRenderSectionData.forEachBlockEntity(consumer, this.renderSectionManager.getRenderLists(), this.renderSectionManager.getSectionsWithGlobalEntities());
     }
 
-    protected abstract void renderBlockEntityList(List<BLOCKENTITY> list, BLOCKENTITY_RENDER_CONTEXT context);
+    protected boolean isBlockEntityListHidden(MinecraftBuiltRenderSectionData<?, BLOCKENTITY> data) {
+        return false;
+    }
+
+    /** Velox: false until the first terrain search is done; until then everything counts as hidden. */
+    public boolean velox$searched() {
+        return this.renderSectionManager != null && this.renderSectionManager.velox$searched();
+    }
+
+    protected abstract void renderBlockEntityList(List<BLOCKENTITY> list, boolean global, BLOCKENTITY_RENDER_CONTEXT context);
 
     private int renderCulledBlockEntities(BLOCKENTITY_RENDER_CONTEXT renderContext) {
         int count = 0;
@@ -298,7 +333,7 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
 
                 count += blockEntities.size();
 
-                this.renderBlockEntityList(blockEntities, renderContext);
+                this.renderBlockEntityList(blockEntities, false, renderContext);
             }
         }
 
@@ -320,9 +355,14 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
                 continue;
             }
 
+            // Velox: nothing to draw when the whole list is behind walls
+            if (this.isBlockEntityListHidden(mcData)) {
+                continue;
+            }
+
             count += blockEntities.size();
 
-            this.renderBlockEntityList(blockEntities, renderContext);
+            this.renderBlockEntityList(blockEntities, true, renderContext);
         }
 
         return count;
@@ -433,6 +473,7 @@ public abstract class SimpleWorldRenderer<WORLD, SECTIONMANAGER extends RenderSe
         if (this.renderSectionManager != null) {
             debugStrings.addAll(this.renderSectionManager.getDebugStrings());
         }
+        debugStrings.addAll(PlatformDebugLines.lines());
         return debugStrings;
     }
 
