@@ -1,4 +1,4 @@
-# Velox
+# Velox Beta
 
 The renderer of [Gore Client](https://github.com/GoreClient/gore-client), for Minecraft 1.8.9 and 1.7.10. Made by 129_.
 
