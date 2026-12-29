@@ -2,7 +2,7 @@
 
 The renderer of [Gore Client](https://github.com/GoreClient/gore-client), for Minecraft 1.8.9 and 1.7.10. Made by 129_.
 
-Velox is a changed version of [Celeritas](https://git.taumc.org/embeddedt/celeritas) by embeddedt, which comes from Embeddium and Sodium. It starts from Celeritas commit `f4c050b44493b827b8ec5569f6c7d2927509a350`. The first commit in this repository has the original version of the files we kept, the later ones are our changes, last made on 2026-12-27 for Gore Client 0.1.36.
+Velox is a changed version of [Celeritas](https://git.taumc.org/embeddedt/celeritas) by embeddedt, which comes from Embeddium and Sodium. It starts from Celeritas commit `f4c050b44493b827b8ec5569f6c7d2927509a350`. The first commit in this repository has the original version of the files we kept, the later ones are our changes, last made on 2026-12-27 for Gore Client 0.1.37.
 
 Please do not ask the Celeritas authors for help with Velox. Their own readme is kept in [CELERITAS-README.md](CELERITAS-README.md).
 
