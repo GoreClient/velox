@@ -609,6 +609,8 @@ fn on_the_card() {
         glUniform1f(place(color, "strength"), 1.);
         glUniform1f(place(color, "light"), 1.);
         glUniform4f(place(color, "grade"), 1., 0., 1., 0.);
+        glUniform4f(place(color, "tone"), 1., 0., 0., 0.);
+        glUniform4f(place(color, "gain"), 1., 1., 1., 0.);
         let square = || {
             glBegin(7);
             for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {

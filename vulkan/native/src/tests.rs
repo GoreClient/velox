@@ -1733,3 +1733,52 @@ fn window_answers_while_waiting() {
     t.join().unwrap();
     unsafe { DestroyWindow(window) };
 }
+
+/// The quick way of reading gives what the careful one does, also past the edges, and into a buffer.
+#[test]
+#[ignore]
+fn quick_reads_are_right() {
+    unsafe {
+        let _g = Card::new(0);
+        let data: Vec<u8> = (0..64 * 64 * 4u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for internal in [0x8058, 0x881A] {
+            let (_f, _) = target(internal);
+            let t = picture(64, 64, internal, Some(&data));
+            glFramebufferTexture2D(0x8D40, 0x8CE0, 0xDE1, t, 0);
+            for (x, y, w, h) in [(0, 0, 64, 64), (5, 9, 31, 17), (-3, -2, 20, 20), (50, 60, 30, 9), (200, 0, 4, 4)] {
+                let n = (w * h) as usize;
+                for format in [0x1908, 0x80E1] {
+                    let (mut quick, mut careful) = (vec![7u8; n * 4], vec![7u8; n * 8]);
+                    glReadPixels(x, y, w, h, format, 0x1401, quick.as_mut_ptr());
+                    glReadPixels(x, y, w, h, format, 0x1403, careful.as_mut_ptr());
+                    assert!((0..n * 4).all(|i| quick[i] == careful[i * 2]), "{internal:x} {format:x} {x} {y} {w} {h}");
+                    if format == 0x1908 {
+                        for j in 0..h {
+                            for i in 0..w {
+                                let (a, b) = (x + i, y + j);
+                                let want = if (0..64).contains(&a) && (0..64).contains(&b) { let k = (b * 64 + a) as usize * 4; [data[k], data[k + 1], data[k + 2], data[k + 3]] } else { [0; 4] };
+                                let k = (j * w + i) as usize * 4;
+                                assert_eq!(quick[k..k + 4], want, "{internal:x} at {a} {b}");
+                            }
+                        }
+                    }
+                    let mut b = 0;
+                    glGenBuffers(1, &mut b);
+                    glBindBuffer(0x88EB, b);
+                    glBufferData(0x88EB, n as isize * 4, null(), 0x88E1);
+                    glReadPixels(x, y, w, h, format, 0x1401, core::ptr::null_mut());
+                    let fence = glFenceSync(0x9117, 0);
+                    let began = std::time::Instant::now();
+                    while glClientWaitSync(fence, 1, 0) == 0x911B {
+                        assert!(began.elapsed().as_secs() < 5, "asking never ends");
+                    }
+                    glDeleteSync(fence);
+                    let mut kept = vec![1u8; n * 4];
+                    glGetBufferSubData(0x88EB, 0, n as isize * 4, kept.as_mut_ptr());
+                    glBindBuffer(0x88EB, 0);
+                    assert!(kept == quick, "through a buffer");
+                }
+            }
+        }
+    }
+}

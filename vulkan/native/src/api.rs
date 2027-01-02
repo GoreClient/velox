@@ -888,6 +888,8 @@ api! {
         let g = gl();
         if w <= 0 || h <= 0 { return; }
         if format == 0x1902 || format == 0x84F9 { once("reading the depth buffer"); return; }
+        let to = g.packed(out, w, h, format, kind);
+        if (w as usize) * (h as usize) <= 1 << 28 && g.read_plain(Area { x, y, w, h }, format, kind, to) { return; }
         let v = g.read(None, Area { x, y, w, h });
         let store = g.pack;
         give(&v, w as usize, format, kind, &store, g.packed(out, w, h, format, kind));
@@ -999,7 +1001,11 @@ api! {
         let g = gl();
         let Some(&s) = g.marks.fences.get(&i) else { return 0x911D };
         if g.s.done() >= s { return 0x911A; }
-        if time == 0 { return 0x911B; }
+        if time == 0 {
+            // Asked with "flush" the work has to be on its way, or someone who asks again and again never gets it.
+            if flags & 1 != 0 && s == g.serial { g.submit(false); }
+            return 0x911B;
+        }
         if s == g.serial { g.submit(false); }
         g.s.wait(s);
         0x911C

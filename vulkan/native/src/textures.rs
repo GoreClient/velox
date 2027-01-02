@@ -668,10 +668,22 @@ impl Gl {
 
     /// `glReadPixels` and `glGetTexImage`: B, G, R, A bytes, bottom row first.
     pub fn read(&mut self, texture: Option<(u32, u32)>, area: Area) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.read_rows(texture, area, |_, row, format| {
+            if is_float(format) {
+                row.chunks_exact(card_pixel(format)).for_each(|p| out.extend_from_slice(&decode(p, format)));
+            } else {
+                out.extend_from_slice(row);
+            }
+        });
+        out
+    }
+    /// The same row by row, the lowest first, as the card keeps them.
+    pub fn read_rows(&mut self, texture: Option<(u32, u32)>, area: Area, mut each: impl FnMut(usize, &[u8], VkFormat)) {
         let pixels = area.w.max(0) as usize * area.h.max(0) as usize;
         // Nobody has a picture of more than that; the caller gets nothing rather than a crash.
         if pixels == 0 || pixels > 1 << 28 {
-            return vec![];
+            return;
         }
         // Before anything is drawn the window means the picture that was shown last.
         if self.fbo != 0 || self.pending.color.is_some() {
@@ -681,7 +693,7 @@ impl Gl {
         let image = source.and_then(|(t, n, _)| if t { self.textures.get(&n) } else { self.renderbuffers.get(&n) }).map_or(Image::default(), |t| t.image);
         let size = card_pixel(image.format);
         let b = unsafe { self.s.d.buffer((pixels * size) as u64, true, true) };
-        unsafe { std::ptr::write_bytes(b.map, 0, pixels * size) };
+        let mut whole = false;
         let mut turn = false;
         if let Some((texture, name, level)) = source {
             let (w, h) = level_size(&image, level.min(31));
@@ -692,6 +704,7 @@ impl Gl {
             {
                 self.settle(texture, name, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 self.end_pass();
+                whole = a.w == area.w && a.h == area.h;
                 let offset = ((a.y - area.y) as u64 * area.w as u64 + (a.x - area.x) as u64) * size as u64;
                 self.frame.cmds.push(Cmd::Download { image: image.image, aspects: VK_IMAGE_ASPECT_COLOR_BIT, level, area: a, row: area.w as u32, to: b.buffer, offset });
             }
@@ -703,23 +716,45 @@ impl Gl {
             self.frame.cmds.push(Cmd::DownloadWindow { area, to: b.buffer, offset: 0 });
             turn = true;
         }
+        // What lies outside of the picture stays black.
+        if !whole {
+            unsafe { std::ptr::write_bytes(b.map, 0, pixels * size) };
+        }
         self.end_pass();
         self.frame.cmds.push(Cmd::Settled);
         self.finish();
         let raw = unsafe { std::slice::from_raw_parts(b.map, pixels * size) };
         let line = area.w as usize * size;
-        let mut out = Vec::with_capacity(pixels * 4);
         for j in 0..area.h as usize {
             let k = if turn { area.h as usize - 1 - j } else { j };
-            let row = &raw[k * line..(k + 1) * line];
-            if is_float(image.format) {
-                row.chunks_exact(size).for_each(|p| out.extend_from_slice(&decode(p, image.format)));
-            } else {
-                out.extend_from_slice(row);
-            }
+            each(j, &raw[k * line..(k + 1) * line], image.format);
         }
         unsafe { self.s.d.drop_buffer(&b) };
-        out
+    }
+    /// Whole pictures in the two usual forms go straight to where the game wants them. False when this is not one.
+    pub unsafe fn read_plain(&mut self, area: Area, format: u32, kind: u32, to: *mut u8) -> bool {
+        let store = self.pack;
+        if !matches!(format, 0x1908 | 0x80E1) || !matches!(kind, 0x1401 | 0x8367) || store.row != 0 || store.skip_rows != 0 || store.skip_pixels != 0 || store.align > 4 || to.is_null() {
+            return false;
+        }
+        let line = area.w as usize * 4;
+        self.read_rows(None, area, |j, row, from| {
+            let to = unsafe { std::slice::from_raw_parts_mut(to.add(j * line), line) };
+            if is_float(from) {
+                for (t, p) in to.chunks_exact_mut(4).zip(row.chunks_exact(card_pixel(from))) {
+                    let v = decode(p, from);
+                    t.copy_from_slice(&if format == 0x1908 { [v[2], v[1], v[0], v[3]] } else { v });
+                }
+            } else if format == 0x80E1 {
+                to.copy_from_slice(row);
+            } else {
+                for (t, p) in to.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+                    let v = u32::from_le_bytes(p.try_into().unwrap());
+                    t.copy_from_slice(&(v & 0xff00ff00 | v >> 16 & 0xff | (v & 0xff) << 16).to_le_bytes());
+                }
+            }
+        });
+        true
     }
 }
 
